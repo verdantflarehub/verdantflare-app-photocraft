@@ -1,0 +1,318 @@
+"""Unit and live PhotoCraft v0.24.1 engine integration tests."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from photocraft_app.config import AppConfig, PUBLIC_TOOLS
+from photocraft_app.engine_adapter import EngineAdapter
+from photocraft_app.models import OperationState, PhotoCraftError
+from photocraft_app.operators import compute_outside_diff
+from photocraft_app.project_client import LocalMockProjectClient
+from photocraft_app.registry import build_etcd_registration
+from photocraft_app.sandbox import task_sandbox
+from photocraft_app.server import create_app
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LOCAL_CLI = REPO_ROOT / ".tmp" / "photocraft-t3-1" / "bin" / "photocraft-cli.exe"
+
+
+def _make_sample_png(path: Path, size: tuple[int, int] = (256, 256), color: tuple[int, int, int] = (180, 140, 120)) -> Path:
+    arr = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+    arr[:, :] = color
+    # Add a green quadrant for color grading checks
+    arr[: size[1] // 2, : size[0] // 2] = (40, 170, 60)
+    Image.fromarray(arr, mode="RGB").save(path, format="PNG")
+    return path
+
+
+class PhotoCraftAppTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cfg = AppConfig(
+            photocraft_cli=str(LOCAL_CLI) if LOCAL_CLI.is_file() else "photocraft-cli",
+            sandbox_root=self.root / "sandbox",
+            models_root=self.root / "models",
+            assets_root=self.root / "assets",
+            db_path=self.root / "ops.db",
+        )
+        self.project_client = LocalMockProjectClient(self.root / "projects")
+        self.project_client.grant("org-a", "user-1", "proj-1", read=True, write=True)
+        self.project_client.grant("org-a", "user-ro", "proj-1", read=True, write=False)
+        self.sample_img = _make_sample_png(self.root / "sample.png")
+        self.patch_img = _make_sample_png(self.root / "patch.png", (128, 128), (190, 150, 130))
+        self.project_client.register_asset("proj-1", "rev-0", "file-1", self.sample_img)
+        self.project_client.register_asset("proj-1", "rev-0", "patch-1", self.patch_img)
+
+        self.app = create_app(
+            config=self.cfg,
+            project_client=self.project_client,
+            valid_tokens={"tok-valid"},
+        )
+        self.client = TestClient(self.app)
+        self.headers = {
+            "Authorization": "Bearer tok-valid",
+            "X-User-Id": "user-1",
+            "X-Organization-Id": "org-a",
+        }
+
+    def tearDown(self) -> None:
+        self.app.state.service.stop()
+        self.tmp.cleanup()
+
+    def _rpc(self, method: str, params: dict | None = None, headers: dict | None = None):
+        return self.client.post(
+            "/mcp",
+            headers=headers if headers is not None else self.headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+        )
+
+    def _wait_terminal(self, op_id: str, timeout: float = 30.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r = self._rpc("tools/call", {"name": "photocraft.operation.get", "arguments": {"operation_id": op_id}})
+            self.assertEqual(r.status_code, 200)
+            data = r.json()["result"]
+            if data["state"] in (OperationState.COMPLETED.value, OperationState.FAILED.value):
+                return data
+            time.sleep(0.1)
+        self.fail(f"Operation {op_id} did not reach terminal state within {timeout}s")
+
+    def test_01_tools_list_and_command_batch_hidden(self) -> None:
+        r = self._rpc("tools/list")
+        self.assertEqual(r.status_code, 200)
+        names = tuple(t["name"] for t in r.json()["result"]["tools"])
+        self.assertEqual(names, PUBLIC_TOOLS)
+        self.assertEqual(len(names), 8)
+
+        reg = build_etcd_registration(self.cfg)
+        self.assertEqual(tuple(t["name"] for t in reg["tools"]), PUBLIC_TOOLS)
+
+        r_bad = self._rpc("tools/call", {"name": "photocraft.command_batch", "arguments": {}})
+        self.assertEqual(r_bad.status_code, 404)
+        self.assertEqual(r_bad.json()["error"]["code"], "TOOL_NOT_FOUND")
+
+    def test_02_auth_and_source_reference_guardrails(self) -> None:
+        self.assertEqual(self._rpc("tools/list", headers={}).status_code, 401)
+        bad_h = dict(self.headers, Authorization="Bearer wrong")
+        self.assertEqual(self._rpc("tools/list", headers=bad_h).status_code, 401)
+
+        r_url = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.color_grade",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "https://evil.example/a.png",
+                    "idempotency_key": "k-url",
+                },
+            },
+        )
+        self.assertEqual(r_url.status_code, 400)
+        self.assertEqual(r_url.json()["error"]["code"], "FORBIDDEN_SOURCE_REFERENCE")
+
+    def test_03_sandbox_traversal_and_symlink_escape_denied(self) -> None:
+        outside = self.root / "secret.txt"
+        outside.write_text("secret", encoding="utf-8")
+        with task_sandbox(self.cfg.sandbox_root, "sb-test") as sb:
+            with self.assertRaises(PhotoCraftError):
+                sb.resolve_read("../secret.txt")
+            with self.assertRaises(PhotoCraftError):
+                sb.resolve_write(str(outside))
+            link_path = sb.read_root / "escape_link.txt"
+            try:
+                os.symlink(outside, link_path)
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(PhotoCraftError) as ctx:
+                    sb.resolve_read("escape_link.txt")
+                self.assertEqual(ctx.exception.code, "SANDBOX_SYMLINK_ESCAPE_DENIED")
+
+    def test_04_oversized_4k_rejected_before_queue(self) -> None:
+        big_path = _make_sample_png(self.root / "big.png", (4000, 2200))
+        self.project_client.register_asset("proj-1", "rev-big", "file-big", big_path)
+        r = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.color_grade",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-big",
+                    "source_file_id": "file-big",
+                    "idempotency_key": "k-big",
+                },
+            },
+        )
+        self.assertEqual(r.status_code, 413)
+        self.assertEqual(r.json()["error"]["code"], "INPUT_DIMENSIONS_EXCEEDED")
+
+    @unittest.skipUnless(LOCAL_CLI.is_file(), "Local photocraft-cli.exe not present")
+    def test_05_live_engine_color_grade_idempotency_and_cross_org(self) -> None:
+        args = {
+            "project_id": "proj-1",
+            "source_revision_id": "rev-0",
+            "source_file_id": "file-1",
+            "idempotency_key": "k-grade-1",
+            "greens_saturation": 35,
+            "greens_lightness": 5,
+        }
+        r1 = self._rpc("tools/call", {"name": "photocraft.color_grade", "arguments": args})
+        self.assertEqual(r1.status_code, 200)
+        op_id = r1.json()["result"]["operation_id"]
+
+        # Same key + same params -> idempotent replay returning identical operation_id
+        r_dup = self._rpc("tools/call", {"name": "photocraft.color_grade", "arguments": args})
+        self.assertEqual(r_dup.status_code, 200)
+        self.assertEqual(r_dup.json()["result"]["operation_id"], op_id)
+
+        # Same key + different params -> 409 IDEMPOTENCY_CONFLICT
+        diff_args = dict(args, greens_saturation=80)
+        r_conf = self._rpc("tools/call", {"name": "photocraft.color_grade", "arguments": diff_args})
+        self.assertEqual(r_conf.status_code, 409)
+        self.assertEqual(r_conf.json()["error"]["code"], "IDEMPOTENCY_CONFLICT")
+
+        # Cross-org query denied
+        other_org = dict(self.headers, **{"X-Organization-Id": "org-b"})
+        r_cross = self._rpc("tools/call", {"name": "photocraft.operation.get", "arguments": {"operation_id": op_id}}, headers=other_org)
+        self.assertEqual(r_cross.status_code, 403)
+
+        done = self._wait_terminal(op_id)
+        self.assertEqual(done["state"], "completed")
+        self.assertEqual(done["provenance"]["reversibility_max_diff"], 0)
+        self.assertTrue(done["result"]["source_sha256_unchanged"])
+
+        # Inspect committed PSD via synchronous tool
+        new_rev = done["result"]["new_revision_id"]
+        psd_art_id = done["result"]["artifacts"]["psd"]["artifact_id"]
+        r_ins = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.document.inspect",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": new_rev,
+                    "source_artifact_id": psd_art_id,
+                },
+            },
+        )
+        self.assertEqual(r_ins.status_code, 200)
+        layer_names = [l["name"] for l in r_ins.json()["result"]["layers"]]
+        self.assertIn("GreenBoost", layer_names)
+
+    @unittest.skipUnless(LOCAL_CLI.is_file(), "Local photocraft-cli.exe not present")
+    def test_06_live_portrait_retouch_and_roi_patch_outside_diff_zero(self) -> None:
+        # 1. Portrait retouch with pores + local warp
+        r_p = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.portrait_retouch",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "idempotency_key": "k-retouch-1",
+                    "strength": "medium",
+                    "add_pores": True,
+                    "control_points": [{"x": 160, "y": 160, "dx": 2.0, "dy": -1.5, "radius": 32}],
+                },
+            },
+        )
+        self.assertEqual(r_p.status_code, 200)
+        done_p = self._wait_terminal(r_p.json()["result"]["operation_id"])
+        self.assertEqual(done_p["state"], "completed")
+        self.assertEqual(done_p["provenance"]["reversibility_max_diff"], 0)
+
+        # Reset head to rev-0 for independent ROI patch test
+        self.project_client.heads["proj-1"] = "rev-0"
+        r_roi = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.composite_patch",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "patch_file_id": "patch-1",
+                    "roi_box": [64, 64, 192, 192],
+                    "feather_px": 16,
+                    "idempotency_key": "k-roi-1",
+                },
+            },
+        )
+        self.assertEqual(r_roi.status_code, 200)
+        done_roi = self._wait_terminal(r_roi.json()["result"]["operation_id"])
+        self.assertEqual(done_roi["state"], "completed")
+        self.assertEqual(done_roi["result"]["metrics"]["outside_diff"], 0)
+        self.assertEqual(done_roi["provenance"]["reversibility_max_diff"], 0)
+
+
+    @unittest.skipUnless(LOCAL_CLI.is_file(), "Local photocraft-cli.exe not present")
+    def test_07_revision_conflict_and_serial_queue(self) -> None:
+        # Advance head revision so rev-0 commit triggers REVISION_CONFLICT
+        self.project_client.heads["proj-1"] = "rev-newer"
+        r = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.color_grade",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "idempotency_key": "k-conflict-1",
+                },
+            },
+        )
+        self.assertEqual(r.status_code, 200)
+        done = self._wait_terminal(r.json()["result"]["operation_id"])
+        self.assertEqual(done["state"], "failed")
+        self.assertEqual(done["error"]["code"], "REVISION_CONFLICT")
+        self.assertEqual(self.project_client.heads["proj-1"], "rev-newer")
+
+        # Reset head and submit 2 concurrent tasks -> verify serial non-overlapping intervals
+        self.project_client.heads["proj-1"] = "rev-0"
+        r1 = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.color_grade",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "idempotency_key": "k-serial-1",
+                },
+            },
+        )
+        r2 = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.color_grade",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "idempotency_key": "k-serial-2",
+                },
+            },
+        )
+        d1 = self._wait_terminal(r1.json()["result"]["operation_id"])
+        d2 = self._wait_terminal(r2.json()["result"]["operation_id"])
+        self.assertIsNotNone(d1["started_at"])
+        self.assertIsNotNone(d1["finished_at"])
+        self.assertIsNotNone(d2["started_at"])
+        # Task 2 started after Task 1 finished (strictly serial concurrency=1)
+        self.assertGreaterEqual(d2["started_at"], d1["finished_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()

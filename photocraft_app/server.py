@@ -1,0 +1,324 @@
+"""FastAPI + JSON-RPC MCP server for verdantflare-app-photocraft with single-worker serial queue."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Header, Request
+from fastapi.responses import JSONResponse
+from PIL import Image
+
+from .config import AppConfig, PHOTOCRAFT_VERSION, PUBLIC_TOOLS
+from .engine_adapter import AdjustmentSpec, EngineAdapter, LayerOverlaySpec
+from .models import IdentityContext, OperationState, PhotoCraftError, SourceRef
+from .operators import (
+    apply_local_mesh_warp,
+    composite_roi_patch_layer,
+    compute_outside_diff,
+    generate_skin_retouch_overlays,
+    make_ab_comparison,
+    sha256_file,
+)
+from .project_client import LocalMockProjectClient, ProjectStorageClient
+from .registry import build_etcd_registration, build_tool_schemas
+from .sandbox import task_sandbox
+
+
+class PhotoCraftService:
+    """Core service coordinating serial execution (concurrency=1), sandbox isolation, and Project commits."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        store: Any,
+        project_client: ProjectStorageClient,
+        engine: EngineAdapter | None = None,
+    ):
+        self.config = config
+        self.store = store
+        self.project_client = project_client
+        self.engine = engine or EngineAdapter(config.photocraft_cli, config.default_timeout_seconds)
+        self._queue: queue.Queue[tuple[str, IdentityContext, dict[str, Any]]] = queue.Queue()
+        self._stop = threading.Event()
+        self._worker = threading.Thread(target=self._worker_loop, name="photocraft-serial-worker", daemon=True)
+        self._worker.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._queue.put(("__STOP__", IdentityContext("", ""), {}))
+        self._worker.join(timeout=5.0)
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return build_tool_schemas()
+
+    def call_tool(self, identity: IdentityContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name not in PUBLIC_TOOLS:
+            raise PhotoCraftError("TOOL_NOT_FOUND", f"Tool '{name}' is not available on public MCP", 404)
+        if name == "photocraft.operation.get":
+            op_id = str(arguments.get("operation_id", "")).strip()
+            if not op_id:
+                raise PhotoCraftError("INVALID_ARGUMENT", "operation_id is required", 400)
+            return self.store.get_for_identity(identity, op_id).to_dict()
+
+        if name == "photocraft.document.inspect":
+            ref = self._parse_source_ref(arguments)
+            with task_sandbox(self.config.sandbox_root, f"inspect_{int(time.time()*1000)}") as sb:
+                dst = sb.resolve_read("document.psd")
+                pulled = self.project_client.pull_source(identity, ref, dst)
+                self._validate_size_limits(pulled.local_path, pulled.size_bytes, check_image=False)
+                info = self.engine.inspect_document(pulled.local_path)
+                info["source_sha256"] = pulled.sha256
+                return info
+
+        # Async tools: validate source ref, idempotency, and admission limits before queuing
+        ref = self._parse_source_ref(arguments)
+        idempotency_key = str(arguments.get("idempotency_key", "")).strip()
+        # Verify read/write access & image size bounds before accepting into queue
+        with task_sandbox(self.config.sandbox_root, f"admit_{int(time.time()*1000)}") as sb:
+            probe_path = sb.resolve_read("probe.png")
+            pulled = self.project_client.pull_source(identity, ref, probe_path)
+            self._validate_size_limits(pulled.local_path, pulled.size_bytes, check_image=True)
+
+        rec, created = self.store.create_or_get(identity, ref.project_id, name, idempotency_key, arguments)
+        if created:
+            self._queue.put((rec.operation_id, identity, {"tool": name, "arguments": arguments}))
+        return rec.to_dict()
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set():
+            op_id, identity, job = self._queue.get()
+            if op_id == "__STOP__":
+                break
+            try:
+                self.store.mark_executing(op_id)
+                result, provenance = self._execute_job(op_id, identity, job["tool"], job["arguments"])
+                self.store.mark_completed(op_id, result, provenance)
+            except PhotoCraftError as exc:
+                self.store.mark_failed(op_id, exc.to_dict(), OperationState.FAILED)
+            except Exception as exc:  # pragma: no cover - defensive catch
+                self.store.mark_failed(
+                    op_id,
+                    {"code": "INTERNAL_ERROR", "message": str(exc)},
+                    OperationState.FAILED,
+                )
+            finally:
+                self._queue.task_done()
+
+    def _execute_job(
+        self,
+        op_id: str,
+        identity: IdentityContext,
+        tool_name: str,
+        args: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        ref = self._parse_source_ref(args)
+        with task_sandbox(self.config.sandbox_root, op_id, cleanup=True) as sb:
+            src_local = sb.resolve_read("source.png")
+            pulled = self.project_client.pull_source(identity, ref, src_local)
+            self._validate_size_limits(pulled.local_path, pulled.size_bytes, check_image=True)
+
+            out_psd = sb.resolve_write("result.psd")
+            out_png = sb.resolve_write("result.png")
+            out_ab = sb.resolve_write("comparison_ab.png")
+            overlays: list[LayerOverlaySpec] = []
+            adjustments: list[AdjustmentSpec] = []
+            metrics: dict[str, Any] = {}
+
+            if tool_name == "photocraft.portrait_retouch":
+                strength = str(args.get("strength", "medium"))
+                add_pores = bool(args.get("add_pores", True))
+                skin_info = generate_skin_retouch_overlays(src_local, sb.write_root, strength=strength, add_pores=add_pores)
+                overlays.append(LayerOverlaySpec("SkinLowFreqEven", skin_info["low_freq_layer"], "Normal", 1.0))
+                if add_pores:
+                    overlays.append(LayerOverlaySpec("SkinHighFreqPores", skin_info["pore_layer"], "SoftLight", 0.35))
+                metrics["skin"] = {k: v for k, v in skin_info.items() if not isinstance(v, Path)}
+                if args.get("control_points"):
+                    warp_info = apply_local_mesh_warp(src_local, sb.write_root, args["control_points"])
+                    overlays.append(LayerOverlaySpec("LocalMeshWarp", warp_info["warp_layer"], "Normal", 1.0))
+                    metrics["warp"] = {k: v for k, v in warp_info.items() if not isinstance(v, Path)}
+
+            elif tool_name == "photocraft.color_grade":
+                g_sat = float(args.get("greens_saturation", 30.0))
+                g_light = float(args.get("greens_lightness", 4.0))
+                adjustments.append(
+                    AdjustmentSpec(
+                        "layer.newAdjustmentLayer.hueSaturation",
+                        {"name": "GreenBoost", "greens": {"hue": 0, "saturation": g_sat, "lightness": g_light}},
+                    )
+                )
+                lut_preset = args.get("lut_preset")
+                if lut_preset:
+                    adjustments.append(
+                        AdjustmentSpec(
+                            "layer.newAdjustmentLayer.colorLookup",
+                            {"name": "FilmLUT", "lut": str(lut_preset)},
+                        )
+                    )
+
+            elif tool_name == "photocraft.composite_patch":
+                roi_list = args.get("roi_box")
+                if not isinstance(roi_list, list) or len(roi_list) != 4:
+                    raise PhotoCraftError("INVALID_ARGUMENT", "roi_box must be [x1, y1, x2, y2]", 400)
+                roi_box = tuple(int(v) for v in roi_list)
+                patch_ref = SourceRef(
+                    project_id=ref.project_id,
+                    source_revision_id=ref.source_revision_id,
+                    source_file_id=args.get("patch_file_id"),
+                    source_artifact_id=args.get("patch_artifact_id"),
+                )
+                patch_local = sb.resolve_read("patch.png")
+                self.project_client.pull_source(identity, patch_ref, patch_local)
+                feather_px = int(args.get("feather_px", 16))
+                comp = composite_roi_patch_layer(src_local, patch_local, roi_box, feather_px, sb.write_root)
+                overlays.append(LayerOverlaySpec("ROIPatchComposite", comp["patch_layer"], "Normal", 1.0))
+                metrics["roi"] = {"roi_box": list(roi_box), "feather_px": comp["feather_px"]}
+
+            elif tool_name in ("photocraft.apply_sfx_makeup", "photocraft.add_atmosphere", "photocraft.export_review"):
+                # Non-destructive baseline adjustment / pass-through layer for deterministic PSD creation
+                adjustments.append(
+                    AdjustmentSpec(
+                        "layer.newAdjustmentLayer.curves",
+                        {"name": f"{tool_name.split('.')[-1]}_adjust", "points": [[0, 0], [128, 128], [255, 255]]},
+                    )
+                )
+
+            doc_info = self.engine.compose_psd_and_png(src_local, out_psd, out_png, overlays=overlays, adjustments=adjustments)
+            restore_diff = self.engine.verify_reversibility(src_local, out_psd, sb.write_root)
+            psd_parity = self.engine.verify_psd_tools_parity(out_psd, doc_info)
+
+            if tool_name == "photocraft.composite_patch":
+                roi_tuple = tuple(int(v) for v in args["roi_box"])
+                metrics["outside_diff"] = compute_outside_diff(src_local, out_png, roi_tuple)
+
+            crop_arg = args.get("crop_box")
+            crop_box = tuple(int(v) for v in crop_arg) if isinstance(crop_arg, list) and len(crop_arg) == 4 else None
+            make_ab_comparison(src_local, out_png, out_ab, crop_box=crop_box)
+
+            provenance = {
+                "source_project_id": ref.project_id,
+                "source_revision_id": pulled.revision_id,
+                "source_artifact_id": pulled.artifact_id,
+                "source_sha256": pulled.sha256,
+                "engine_version": PHOTOCRAFT_VERSION,
+                "reversibility_max_diff": restore_diff,
+                "psd_tools_parity": psd_parity,
+            }
+            committed = self.project_client.commit_outputs(
+                identity=identity,
+                project_id=ref.project_id,
+                expected_revision_id=ref.source_revision_id,
+                commit_id=f"commit_{op_id}",
+                outputs={"png": out_png, "psd": out_psd, "comparison_ab": out_ab},
+                provenance=provenance,
+            )
+            result = {
+                "project_id": committed.project_id,
+                "new_revision_id": committed.revision_id,
+                "artifacts": committed.artifacts,
+                "layers": doc_info.get("layers", []),
+                "metrics": metrics,
+                "source_sha256_unchanged": sha256_file(src_local) == pulled.sha256,
+            }
+            return result, provenance
+
+    @staticmethod
+    def _parse_source_ref(args: dict[str, Any]) -> SourceRef:
+        ref = SourceRef(
+            project_id=str(args.get("project_id", "")),
+            source_revision_id=str(args.get("source_revision_id", "")),
+            source_file_id=args.get("source_file_id"),
+            source_artifact_id=args.get("source_artifact_id"),
+        )
+        ref.validate()
+        return ref
+
+    def _validate_size_limits(self, path: Path, size_bytes: int, check_image: bool = True) -> None:
+        if size_bytes > self.config.max_file_bytes:
+            raise PhotoCraftError(
+                "INPUT_FILE_TOO_LARGE",
+                f"File size {size_bytes} exceeds hard limit {self.config.max_file_bytes} bytes",
+                413,
+            )
+        if check_image:
+            with Image.open(path) as im:
+                w, h = im.size
+            if max(w, h) > max(self.config.max_width, self.config.max_height) or (w * h) > (
+                self.config.max_width * self.config.max_height
+            ):
+                raise PhotoCraftError(
+                    "INPUT_DIMENSIONS_EXCEEDED",
+                    f"Image {w}x{h} exceeds hard 4K limit ({self.config.max_width}x{self.config.max_height})",
+                    413,
+                )
+
+
+def create_app(
+    config: AppConfig | None = None,
+    project_client: ProjectStorageClient | None = None,
+    engine: EngineAdapter | None = None,
+    valid_tokens: set[str] | None = None,
+) -> FastAPI:
+    from .store import OperationStore
+
+    cfg = config or AppConfig.from_env()
+    store = OperationStore(cfg.db_path)
+    pclient = project_client or LocalMockProjectClient(cfg.sandbox_root / "_mock_project_store")
+    service = PhotoCraftService(cfg, store, pclient, engine=engine)
+
+    app = FastAPI(title="VerdantFlare PhotoCraft MCP", version=cfg.app_version)
+    app.state.service = service
+    app.state.config = cfg
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": cfg.service_name,
+            "version": cfg.app_version,
+            "engine_version": PHOTOCRAFT_VERSION,
+        }
+
+    @app.get("/internal/registration")
+    def internal_registration() -> dict[str, Any]:
+        return build_etcd_registration(cfg)
+
+    @app.post("/mcp")
+    async def mcp_endpoint(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_user_id: str | None = Header(default=None),
+        x_organization_id: str | None = Header(default=None),
+    ) -> JSONResponse:
+        if not authorization or not authorization.startswith("Bearer "):
+            return JSONResponse(status_code=401, content={"error": {"code": "UNAUTHORIZED", "message": "Missing Bearer token"}})
+        token = authorization.removeprefix("Bearer ").strip()
+        if not token or (valid_tokens is not None and token not in valid_tokens):
+            return JSONResponse(status_code=401, content={"error": {"code": "UNAUTHORIZED", "message": "Invalid Bearer token"}})
+        if not x_user_id or not x_organization_id:
+            return JSONResponse(
+                status_code=401,
+                content={"error": {"code": "MISSING_IDENTITY", "message": "X-User-Id and X-Organization-Id are required"}},
+            )
+        identity = IdentityContext(user_id=x_user_id, organization_id=x_organization_id, bearer_token=token)
+        body = await request.json()
+        req_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+
+        try:
+            if method == "tools/list":
+                return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": {"tools": service.list_tools()}})
+            if method == "tools/call":
+                tool_name = str(params.get("name", ""))
+                arguments = params.get("arguments") or {}
+                res = service.call_tool(identity, tool_name, arguments)
+                return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": res})
+            raise PhotoCraftError("METHOD_NOT_FOUND", f"Unsupported MCP method: {method}", 404)
+        except PhotoCraftError as exc:
+            return JSONResponse(status_code=exc.http_status, content={"jsonrpc": "2.0", "id": req_id, "error": exc.to_dict()})
+
+    return app

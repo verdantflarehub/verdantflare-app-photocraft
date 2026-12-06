@@ -1,0 +1,111 @@
+"""Data models, error codes, and 5-state operation contract for verdantflare-app-photocraft."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class OperationState(str, Enum):
+    """Aligned with Studio Blender/World MCP operation.get 5-state enum."""
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    RETRYABLE = "retryable"
+    UNKNOWN = "unknown"
+
+
+class QueueState(str, Enum):
+    """Auxiliary queue indicator orthogonal to the 5-state enum."""
+
+    QUEUED = "queued"
+    EXECUTING = "executing"
+    DONE = "done"
+
+
+class PhotoCraftError(Exception):
+    """Structured error carrying stable machine-readable code and HTTP status."""
+
+    def __init__(self, code: str, message: str, http_status: int = 400, details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+        self.details = details or {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "details": self.details,
+        }
+
+
+@dataclass(frozen=True)
+class IdentityContext:
+    user_id: str
+    organization_id: str
+    bearer_token: str = ""
+
+
+@dataclass(frozen=True)
+class SourceRef:
+    project_id: str
+    source_revision_id: str
+    source_file_id: str | None = None
+    source_artifact_id: str | None = None
+
+    def validate(self) -> None:
+        if not self.project_id or not self.source_revision_id:
+            raise PhotoCraftError("INVALID_ARGUMENT", "project_id and source_revision_id are required", 400)
+        if not self.source_file_id and not self.source_artifact_id:
+            raise PhotoCraftError(
+                "INVALID_ARGUMENT",
+                "Either source_file_id or source_artifact_id must be provided",
+                400,
+            )
+        for val in (self.project_id, self.source_revision_id, self.source_file_id or "", self.source_artifact_id or ""):
+            if "://" in val or ".." in val or val.startswith("/") or (len(val) > 1 and val[1] == ":"):
+                raise PhotoCraftError(
+                    "FORBIDDEN_SOURCE_REFERENCE",
+                    "Arbitrary URLs and host file paths are forbidden; use Project artifact references",
+                    400,
+                )
+
+
+@dataclass
+class OperationRecord:
+    operation_id: str
+    tool_name: str
+    user_id: str
+    organization_id: str
+    project_id: str
+    idempotency_key: str
+    params_hash: str
+    state: OperationState
+    queue_state: QueueState
+    queue_position: int
+    created_at: float
+    started_at: float | None = None
+    finished_at: float | None = None
+    result: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    provenance: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "operation_id": self.operation_id,
+            "tool_name": self.tool_name,
+            "project_id": self.project_id,
+            "state": self.state.value,
+            "queue_state": self.queue_state.value,
+            "queue_position": self.queue_position,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "result": self.result,
+            "error": self.error,
+            "provenance": self.provenance,
+        }
