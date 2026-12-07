@@ -109,8 +109,10 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertEqual(r_models.json()["required_count"], 7)
 
         r_bad = self._rpc("tools/call", {"name": "photocraft.command_batch", "arguments": {}})
-        self.assertEqual(r_bad.status_code, 404)
-        self.assertEqual(r_bad.json()["error"]["code"], "TOOL_NOT_FOUND")
+        self.assertEqual(r_bad.status_code, 200)
+        self.assertTrue(r_bad.json()["result"]["isError"])
+        self.assertEqual(r_bad.json()["result"]["error"]["code"], "TOOL_NOT_FOUND")
+        self.assertEqual(r_bad.json()["result"]["error"]["http_status"], 404)
 
     def test_02_auth_and_source_reference_guardrails(self) -> None:
         self.assertEqual(self._rpc("tools/list", headers={}).status_code, 401)
@@ -129,8 +131,10 @@ class PhotoCraftAppTests(unittest.TestCase):
                 },
             },
         )
-        self.assertEqual(r_url.status_code, 400)
-        self.assertEqual(r_url.json()["error"]["code"], "FORBIDDEN_SOURCE_REFERENCE")
+        self.assertEqual(r_url.status_code, 200)
+        self.assertTrue(r_url.json()["result"]["isError"])
+        self.assertEqual(r_url.json()["result"]["error"]["code"], "FORBIDDEN_SOURCE_REFERENCE")
+        self.assertEqual(r_url.json()["result"]["error"]["http_status"], 400)
 
     def test_03_sandbox_traversal_and_symlink_escape_denied(self) -> None:
         outside = self.root / "secret.txt"
@@ -165,8 +169,10 @@ class PhotoCraftAppTests(unittest.TestCase):
                 },
             },
         )
-        self.assertEqual(r.status_code, 413)
-        self.assertEqual(r.json()["error"]["code"], "INPUT_DIMENSIONS_EXCEEDED")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["result"]["isError"])
+        self.assertEqual(r.json()["result"]["error"]["code"], "INPUT_DIMENSIONS_EXCEEDED")
+        self.assertEqual(r.json()["result"]["error"]["http_status"], 413)
 
     @unittest.skipUnless(LOCAL_CLI.is_file(), "Local photocraft-cli.exe not present")
     def test_05_live_engine_color_grade_idempotency_and_cross_org(self) -> None:
@@ -190,13 +196,17 @@ class PhotoCraftAppTests(unittest.TestCase):
         # Same key + different params -> 409 IDEMPOTENCY_CONFLICT
         diff_args = dict(args, greens_saturation=80)
         r_conf = self._rpc("tools/call", {"name": "photocraft.color_grade", "arguments": diff_args})
-        self.assertEqual(r_conf.status_code, 409)
-        self.assertEqual(r_conf.json()["error"]["code"], "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(r_conf.status_code, 200)
+        self.assertTrue(r_conf.json()["result"]["isError"])
+        self.assertEqual(r_conf.json()["result"]["error"]["code"], "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(r_conf.json()["result"]["error"]["http_status"], 409)
 
         # Cross-org query denied
         other_org = dict(self.headers, **{"X-Organization-Id": "org-b"})
         r_cross = self._rpc("tools/call", {"name": "photocraft.operation.get", "arguments": {"operation_id": op_id}}, headers=other_org)
-        self.assertEqual(r_cross.status_code, 403)
+        self.assertEqual(r_cross.status_code, 200)
+        self.assertTrue(r_cross.json()["result"]["isError"])
+        self.assertEqual(r_cross.json()["result"]["error"]["http_status"], 403)
 
         done = self._wait_terminal(op_id)
         self.assertEqual(done["state"], "completed")
@@ -387,6 +397,34 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertEqual(hdrs["Authorization"], "Bearer int-tok")
         self.assertEqual(hdrs["X-User-Id"], "u1")
         self.assertEqual(hdrs["X-Organization-Id"], "o1")
+
+    def test_10_internal_token_strict_enforcement(self) -> None:
+        strict_cfg = AppConfig(
+            app_version="0.1.3",
+            db_path=self.root / "strict.db",
+            sandbox_root=self.root / "strict_sandbox",
+            assets_root=self.root / "strict_assets",
+            models_root=self.root / "strict_models",
+            storage_mode="local",
+            internal_token="paired-secret-token-12345",
+            etcd_enable=False,
+        )
+        strict_app = create_app(config=strict_cfg, project_client=self.project_client)
+        with TestClient(strict_app) as client:
+            bad_resp = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                headers={"Authorization": "Bearer wrong-token", "X-User-Id": "u1", "X-Organization-Id": "o1"},
+            )
+            self.assertEqual(bad_resp.status_code, 401)
+            ok_resp = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "photocraft.operation.get", "arguments": {"operation_id": "nonexistent"}}},
+                headers={"Authorization": "Bearer paired-secret-token-12345", "X-User-Id": "u1", "X-Organization-Id": "o1"},
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+            self.assertTrue(ok_resp.json()["result"]["isError"])
+            self.assertEqual(ok_resp.json()["result"]["error"]["code"], "OPERATION_NOT_FOUND")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import time
@@ -300,6 +301,9 @@ def create_app(
     from .store import OperationStore
 
     cfg = config or AppConfig.from_env()
+    effective_valid_tokens = valid_tokens
+    if effective_valid_tokens is None and cfg.internal_token:
+        effective_valid_tokens = {cfg.internal_token}
     store = OperationStore(cfg.db_path)
     if project_client is not None:
         pclient = project_client
@@ -357,7 +361,7 @@ def create_app(
         if not authorization or not authorization.startswith("Bearer "):
             return JSONResponse(status_code=401, content={"error": {"code": "UNAUTHORIZED", "message": "Missing Bearer token"}})
         token = authorization.removeprefix("Bearer ").strip()
-        if not token or (valid_tokens is not None and token not in valid_tokens):
+        if not token or (effective_valid_tokens is not None and token not in effective_valid_tokens):
             return JSONResponse(status_code=401, content={"error": {"code": "UNAUTHORIZED", "message": "Invalid Bearer token"}})
         if not x_user_id or not x_organization_id:
             return JSONResponse(
@@ -376,7 +380,24 @@ def create_app(
             if method == "tools/call":
                 tool_name = str(params.get("name", ""))
                 arguments = params.get("arguments") or {}
-                res = service.call_tool(identity, tool_name, arguments)
+                try:
+                    res = service.call_tool(identity, tool_name, arguments)
+                except PhotoCraftError as exc:
+                    err_payload = exc.to_dict()
+                    err_payload["http_status"] = exc.http_status
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "isError": True,
+                                "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                                "structuredContent": {"error": err_payload},
+                                "error": err_payload,
+                            },
+                        },
+                    )
                 return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": res})
             raise PhotoCraftError("METHOD_NOT_FOUND", f"Unsupported MCP method: {method}", 404)
         except PhotoCraftError as exc:
