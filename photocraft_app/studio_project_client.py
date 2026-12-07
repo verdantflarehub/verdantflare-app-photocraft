@@ -85,10 +85,14 @@ class StudioProjectClient:
 
         with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds) as client:
             # 1. Open project snapshot via app-project /internal/v1/project/open
+            # Note: app-project strictjson rejects explicit false/empty omitempty fields.
+            open_payload: dict[str, Any] = {"project_id": ref.project_id}
+            if ref.source_revision_id:
+                open_payload["revision_id"] = ref.source_revision_id
             open_resp = client.post(
                 f"{self.project_url}/internal/v1/project/open",
                 headers={**proj_headers, "Content-Type": "application/json", "Accept-Encoding": "identity"},
-                json={"project_id": ref.project_id, "require_write": False},
+                json=open_payload,
             )
             if open_resp.status_code in (401, 403):
                 raise PhotoCraftError("PERMISSION_DENIED", "Read permission denied for target project", 403)
@@ -229,29 +233,18 @@ class StudioProjectClient:
                     }
                 )
 
-            # Step 4: Commit new revision via app-project :8444/mcp project.commit
-            project_mcp_url = os.getenv("PHOTOCRAFT_PROJECT_MCP_URL", "").strip()
-            if not project_mcp_url:
-                project_mcp_url = f"{self.project_url.replace(':8443', ':8444')}/mcp"
+            # Step 4: Commit new revision via app-project /internal/v1/project/commit
             commit_uuid = commit_id if _is_uuid7(commit_id) else _uuid7_str()
-            rpc_body = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "tools/call",
-                "params": {
-                    "name": "project.commit",
-                    "arguments": {
-                        "project_id": project_id,
-                        "expected_revision_id": expected_revision_id,
-                        "commit_id": commit_uuid,
-                        "changes": {"upsert_files": upsert_files},
-                    },
-                },
+            commit_body = {
+                "project_id": project_id,
+                "expected_revision_id": expected_revision_id,
+                "commit_id": commit_uuid,
+                "changes": {"upsert_files": upsert_files},
             }
             commit_resp = client.post(
-                project_mcp_url,
+                f"{self.project_url}/internal/v1/project/commit",
                 headers={**proj_headers, "Content-Type": "application/json", "Accept": "application/json"},
-                json=rpc_body,
+                json=commit_body,
             )
             if commit_resp.status_code in (401, 403):
                 raise PhotoCraftError("PERMISSION_DENIED", "Project write permission denied", 403)
@@ -261,23 +254,7 @@ class StudioProjectClient:
                 raise PhotoCraftError("PROJECT_COMMIT_FAILED", f"Project commit failed ({commit_resp.status_code}): {commit_resp.text[:200]}", 502)
 
             cdata = commit_resp.json()
-            if cdata.get("error"):
-                msg = str(cdata["error"])
-                if "conflict" in msg.lower() or "revision" in msg.lower():
-                    raise PhotoCraftError("REVISION_CONFLICT", msg, 409)
-                raise PhotoCraftError("PROJECT_COMMIT_FAILED", msg, 502)
-
-            res = cdata.get("result") or {}
-            if res.get("isError"):
-                msg = str(res)
-                if "conflict" in msg.lower() or "revision" in msg.lower():
-                    raise PhotoCraftError("REVISION_CONFLICT", msg, 409)
-                if "permission" in msg.lower() or "denied" in msg.lower():
-                    raise PhotoCraftError("PERMISSION_DENIED", msg, 403)
-                raise PhotoCraftError("PROJECT_COMMIT_FAILED", msg, 502)
-
-            structured = res.get("structuredContent") or res
-            new_rev = str(structured.get("revision_id") or structured.get("head_revision_id") or "")
+            new_rev = str(cdata.get("revision_id") or cdata.get("head_revision_id") or "")
             return CommittedRevision(
                 project_id=project_id,
                 revision_id=new_rev,
