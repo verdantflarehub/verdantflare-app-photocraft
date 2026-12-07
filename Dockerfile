@@ -15,7 +15,10 @@ RUN set -eux; \
     mkdir -p /opt/photocraft; \
     tar -xzf /tmp/photocraft.tar.gz -C /opt/photocraft; \
     rm -f /tmp/photocraft.tar.gz; \
-    find /opt/photocraft -name photocraft-cli -type f -exec ln -sf {} /usr/local/bin/photocraft-cli \;; \
+    cli_bin="$(find /opt/photocraft -path '*/bin/photocraft-cli' -o -name photocraft-cli -type f | head -n 1)"; \
+    test -n "$cli_bin"; \
+    chmod +x "$cli_bin"; \
+    ln -sf "$cli_bin" /usr/local/bin/photocraft-cli; \
     photocraft-cli --version
 
 WORKDIR /app
