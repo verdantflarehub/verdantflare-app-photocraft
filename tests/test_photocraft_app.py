@@ -14,12 +14,13 @@ from PIL import Image
 
 from photocraft_app.config import AppConfig, PUBLIC_TOOLS
 from photocraft_app.engine_adapter import EngineAdapter
-from photocraft_app.models import OperationState, PhotoCraftError
+from photocraft_app.models import IdentityContext, OperationState, PhotoCraftError, SourceRef
 from photocraft_app.operators import compute_outside_diff
 from photocraft_app.project_client import LocalMockProjectClient
-from photocraft_app.registry import build_etcd_registration
+from photocraft_app.registry import build_etcd_registration, build_etcd_v3_put_body
 from photocraft_app.sandbox import task_sandbox
 from photocraft_app.server import create_app
+from photocraft_app.studio_project_client import StudioProjectClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCAL_CLI = REPO_ROOT / ".tmp" / "photocraft-t3-1" / "bin" / "photocraft-cli.exe"
@@ -94,8 +95,18 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertEqual(names, PUBLIC_TOOLS)
         self.assertEqual(len(names), 8)
 
-        reg = build_etcd_registration(self.cfg)
+        reg = build_etcd_registration(self.cfg, installation_id="inst-1")
         self.assertEqual(tuple(t["name"] for t in reg["tools"]), PUBLIC_TOOLS)
+        self.assertEqual(reg["domain"], "photocraft")
+        self.assertEqual(reg["app_id"], "photocraft")
+        self.assertEqual(reg["installation_id"], "inst-1")
+        self.assertTrue(reg["endpoint"].endswith("/mcp"))
+        self.assertTrue(reg["health_endpoint"].endswith("/healthz"))
+        self.assertTrue(reg["updated_at"].endswith("Z"))
+
+        r_models = self.client.get("/internal/models/status")
+        self.assertEqual(r_models.status_code, 200)
+        self.assertEqual(r_models.json()["required_count"], 7)
 
         r_bad = self._rpc("tools/call", {"name": "photocraft.command_batch", "arguments": {}})
         self.assertEqual(r_bad.status_code, 404)
@@ -312,6 +323,70 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertIsNotNone(d2["started_at"])
         # Task 2 started after Task 1 finished (strictly serial concurrency=1)
         self.assertGreaterEqual(d2["started_at"], d1["finished_at"])
+
+    @unittest.skipUnless(LOCAL_CLI.is_file(), "Local photocraft-cli.exe not present")
+    def test_08_live_sfx_makeup_and_atmosphere_layers(self) -> None:
+        r_sfx = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.apply_sfx_makeup",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "idempotency_key": "k-sfx-1",
+                    "anchor_region": "cheek",
+                    "normalized_length": 0.25,
+                },
+            },
+        )
+        self.assertEqual(r_sfx.status_code, 200)
+        done_sfx = self._wait_terminal(r_sfx.json()["result"]["operation_id"])
+        self.assertEqual(done_sfx["state"], "completed")
+        self.assertEqual(done_sfx["provenance"]["reversibility_max_diff"], 0)
+        sfx_layers = [l["name"] for l in done_sfx["result"]["layers"]]
+        self.assertIn("SFXMakeupOverlay", sfx_layers)
+
+        self.project_client.heads["proj-1"] = "rev-0"
+        r_atmo = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.add_atmosphere",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "idempotency_key": "k-atmo-1",
+                    "midground_opacity": 0.5,
+                    "foreground_opacity": 0.2,
+                    "tint_rgb": [205, 220, 238],
+                },
+            },
+        )
+        self.assertEqual(r_atmo.status_code, 200)
+        done_atmo = self._wait_terminal(r_atmo.json()["result"]["operation_id"])
+        self.assertEqual(done_atmo["state"], "completed")
+        self.assertEqual(done_atmo["provenance"]["reversibility_max_diff"], 0)
+        atmo_layers = [l["name"] for l in done_atmo["result"]["layers"]]
+        self.assertIn("AtmosphereMidgroundHaze", atmo_layers)
+        self.assertIn("AtmosphereForegroundMist", atmo_layers)
+
+    def test_09_etcd_put_body_and_studio_client_headers(self) -> None:
+        import base64
+        import json
+
+        reg = build_etcd_registration(self.cfg)
+        body = build_etcd_v3_put_body("/verdantflare/mcp/services/photocraft", reg, lease_id=999)
+        self.assertEqual(base64.b64decode(body["key"]).decode("utf-8"), "/verdantflare/mcp/services/photocraft")
+        decoded = json.loads(base64.b64decode(body["value"]).decode("utf-8"))
+        self.assertEqual(decoded["domain"], "photocraft")
+        self.assertEqual(body["lease"], "999")
+
+        sc = StudioProjectClient("https://studio-project:8095", "https://artifact:8094", internal_token="int-tok")
+        hdrs = sc._headers(IdentityContext(user_id="u1", organization_id="o1", bearer_token="user-tok"))
+        self.assertEqual(hdrs["Authorization"], "Bearer int-tok")
+        self.assertEqual(hdrs["X-User-Id"], "u1")
+        self.assertEqual(hdrs["X-Organization-Id"], "o1")
 
 
 if __name__ == "__main__":

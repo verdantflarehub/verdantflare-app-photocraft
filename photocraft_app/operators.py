@@ -3,12 +3,100 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 from PIL import Image
+
+APPROVED_CPU_MODELS: tuple[dict[str, str], ...] = (
+    {
+        "id": "depth_anything_v2_vits",
+        "filename": "depth_anything_v2_vits_fp16.onnx",
+        "license": "Apache-2.0",
+        "role": "depth_estimation",
+    },
+    {
+        "id": "birefnet_portrait",
+        "filename": "birefnet_portrait_fp16.onnx",
+        "license": "MIT",
+        "role": "portrait_matting",
+    },
+    {
+        "id": "sam2_1_hiera_tiny_encoder",
+        "filename": "sam2.1_hiera_tiny_encoder_fp16.onnx",
+        "license": "Apache-2.0",
+        "role": "local_segmentation_encoder",
+    },
+    {
+        "id": "mediapipe_selfie_multiclass",
+        "filename": "selfie_multiclass_256x256.tflite",
+        "license": "Apache-2.0",
+        "role": "face_skin_hair_parsing",
+    },
+    {
+        "id": "mediapipe_face_landmarker",
+        "filename": "face_landmarker.task",
+        "license": "Apache-2.0",
+        "role": "face_478_landmarks",
+    },
+    {
+        "id": "mediapipe_pose_landmarker",
+        "filename": "pose_landmarker_lite.task",
+        "license": "Apache-2.0",
+        "role": "pose_33_landmarks",
+    },
+    {
+        "id": "mediapipe_hand_landmarker",
+        "filename": "hand_landmarker.task",
+        "license": "Apache-2.0",
+        "role": "hand_21_landmarks",
+    },
+)
+
+
+def inspect_models_volume(models_root: Path) -> dict[str, Any]:
+    """Inspect /models volume for the 7 approved pure-CPU commercial-safe weights and manifest."""
+    manifest_path = models_root / "models-manifest.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {"error": "invalid_manifest_json"}
+
+    entries: list[dict[str, Any]] = []
+    present_count = 0
+    total_bytes = 0
+    for spec in APPROVED_CPU_MODELS:
+        fpath = models_root / spec["filename"]
+        exists = fpath.is_file()
+        size_bytes = fpath.stat().st_size if exists else 0
+        if exists:
+            present_count += 1
+            total_bytes += size_bytes
+        entries.append(
+            {
+                "id": spec["id"],
+                "filename": spec["filename"],
+                "license": spec["license"],
+                "role": spec["role"],
+                "present": exists,
+                "bytes": size_bytes,
+            }
+        )
+    return {
+        "models_root": str(models_root),
+        "manifest_present": manifest_path.is_file(),
+        "manifest_version": manifest.get("version") if isinstance(manifest, dict) else None,
+        "present_count": present_count,
+        "required_count": len(APPROVED_CPU_MODELS),
+        "total_bytes": total_bytes,
+        "all_present": present_count == len(APPROVED_CPU_MODELS),
+        "models": entries,
+    }
 
 
 def sha256_file(path: Path) -> str:
@@ -181,3 +269,155 @@ def make_ab_comparison(orig_path: Path, edited_path: Path, out_path: Path, crop_
     board.paste(im2, (w + 8, 0))
     board.save(out_path, format="PNG")
     return out_path
+
+
+def _generate_procedural_scar_rgba(width: int = 512, height: int = 256, seed: int = 42) -> Image.Image:
+    """Deterministic fallback linear scar/cut RGBA asset when managed CC0 SFX PNG is absent."""
+    rng = np.random.default_rng(seed)
+    canvas = np.zeros((height, width, 4), dtype=np.uint8)
+    cy = height // 2
+    pts = []
+    for i in range(9):
+        px = int(width * (0.12 + 0.76 * i / 8.0))
+        py = int(cy + rng.integers(-6, 7))
+        pts.append((px, py))
+    for i in range(len(pts) - 1):
+        cv2.line(canvas, pts[i], pts[i + 1], (95, 22, 26, 210), thickness=6, lineType=cv2.LINE_AA)
+        cv2.line(canvas, pts[i], pts[i + 1], (155, 38, 42, 240), thickness=2, lineType=cv2.LINE_AA)
+    canvas = cv2.GaussianBlur(canvas, (5, 5), 1.2)
+    return Image.fromarray(canvas, mode="RGBA")
+
+
+def apply_sfx_makeup_overlay(
+    src_path: Path,
+    out_dir: Path,
+    assets_root: Path,
+    asset_name: str = "scar-linear-baseline-512x256.png",
+    anchor_region: str = "cheek",
+    normalized_center: list[float] | None = None,
+    normalized_length: float = 0.22,
+    angle_deg: float = -15.0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Place a deterministic landmark/region-anchored scar or cut SFX overlay onto a full-canvas RGBA layer."""
+    base = Image.open(src_path).convert("RGB")
+    bw, bh = base.size
+
+    default_centers = {
+        "cheek": (0.56, 0.48),
+        "hand_back": (0.50, 0.65),
+        "forehead": (0.50, 0.28),
+    }
+    if normalized_center and len(normalized_center) == 2:
+        nx, ny = float(normalized_center[0]), float(normalized_center[1])
+    else:
+        nx, ny = default_centers.get(anchor_region, (0.52, 0.50))
+    nx = max(0.05, min(0.95, nx))
+    ny = max(0.05, min(0.95, ny))
+
+    safe_name = Path(asset_name).name
+    asset_path = assets_root / "sfx" / safe_name
+    if asset_path.is_file():
+        stamp = Image.open(asset_path).convert("RGBA")
+        asset_source = str(asset_path.name)
+    else:
+        stamp = _generate_procedural_scar_rgba(seed=seed)
+        asset_source = "procedural_fallback"
+
+    target_w = max(16, int(min(bw, bh) * max(0.05, min(0.6, float(normalized_length)))))
+    aspect = stamp.height / max(1, stamp.width)
+    target_h = max(8, int(target_w * aspect))
+    stamp = stamp.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    stamp = stamp.rotate(float(angle_deg), resample=Image.Resampling.BICUBIC, expand=True)
+
+    canvas = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    px = int(nx * bw - stamp.width / 2)
+    py = int(ny * bh - stamp.height / 2)
+    canvas.alpha_composite(stamp, dest=(px, py))
+
+    out_path = out_dir / "sfx_makeup_layer.png"
+    canvas.save(out_path, format="PNG")
+    return {
+        "sfx_layer": out_path,
+        "anchor_region": anchor_region,
+        "asset_source": asset_source,
+        "center_px": [int(nx * bw), int(ny * bh)],
+        "stamp_size": [stamp.width, stamp.height],
+    }
+
+
+def _generate_procedural_haze_gray(width: int, height: int, seed: int = 42) -> np.ndarray:
+    """Deterministic multi-octave cloud/haze density map (0..1 float32)."""
+    rng = np.random.default_rng(seed)
+    acc = np.zeros((height, width), dtype=np.float32)
+    for grid, weight in ((8, 0.50), (16, 0.30), (32, 0.20)):
+        coarse = rng.random((grid, grid), dtype=np.float32)
+        up = cv2.resize(coarse, (width, height), interpolation=cv2.INTER_CUBIC)
+        acc += up * weight
+    acc = cv2.GaussianBlur(acc, (0, 0), max(3.0, min(width, height) * 0.02))
+    lo, hi = float(acc.min()), float(acc.max())
+    if hi > lo:
+        acc = (acc - lo) / (hi - lo)
+    return np.clip(acc, 0.0, 1.0)
+
+
+def generate_atmosphere_overlays(
+    src_path: Path,
+    out_dir: Path,
+    assets_root: Path,
+    midground_opacity: float = 0.45,
+    foreground_opacity: float = 0.22,
+    tint_rgb: list[int] | tuple[int, int, int] = (210, 224, 240),
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Generate depth-aware midground haze (behind subject) and foreground edge mist RGBA layers."""
+    rgb = np.asarray(Image.open(src_path).convert("RGB"), dtype=np.uint8)
+    bh, bw, _ = rgb.shape
+
+    smoke_path = assets_root / "smoke" / "midground-haze-1024.png"
+    if smoke_path.is_file():
+        smoke_img = Image.open(smoke_path).convert("L").resize((bw, bh), Image.Resampling.BILINEAR)
+        density = np.asarray(smoke_img, dtype=np.float32) / 255.0
+        smoke_source = smoke_path.name
+    else:
+        density = _generate_procedural_haze_gray(bw, bh, seed=seed)
+        smoke_source = "procedural_fallback"
+
+    # Approximate foreground subject mask (skin + central silhouette prior) so midground haze sits behind subject
+    skin_m = build_skin_mask_cpu(rgb).astype(np.float32) / 255.0
+    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+    rx = ((xx - bw * 0.5) / max(1.0, bw * 0.28)) ** 2
+    ry = ((yy - bh * 0.55) / max(1.0, bh * 0.42)) ** 2
+    center_prior = np.clip(1.0 - (rx + ry), 0.0, 1.0)
+    subject_mask = np.clip(np.maximum(skin_m, center_prior * 0.85), 0.0, 1.0)
+    bg_mask = 1.0 - subject_mask
+
+    r, g, b = (int(tint_rgb[0]), int(tint_rgb[1]), int(tint_rgb[2]))
+    mid_alpha = np.clip(density * bg_mask * float(midground_opacity) * 255.0, 0, 255).astype(np.uint8)
+    mid_rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
+    mid_rgba[..., 0] = r
+    mid_rgba[..., 1] = g
+    mid_rgba[..., 2] = b
+    mid_rgba[..., 3] = mid_alpha
+    mid_path = out_dir / "atmosphere_midground_haze.png"
+    Image.fromarray(mid_rgba, mode="RGBA").save(mid_path, format="PNG")
+
+    # Foreground edge mist strongest near lower/outer frame edges
+    edge_grad = np.clip((yy / max(1.0, bh)) * 0.7 + (1.0 - center_prior) * 0.3, 0.0, 1.0)
+    fg_alpha = np.clip(density * edge_grad * float(foreground_opacity) * 255.0, 0, 255).astype(np.uint8)
+    fg_rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
+    fg_rgba[..., 0] = r
+    fg_rgba[..., 1] = g
+    fg_rgba[..., 2] = b
+    fg_rgba[..., 3] = fg_alpha
+    fg_path = out_dir / "atmosphere_foreground_mist.png"
+    Image.fromarray(fg_rgba, mode="RGBA").save(fg_path, format="PNG")
+
+    return {
+        "midground_layer": mid_path,
+        "foreground_layer": fg_path,
+        "smoke_source": smoke_source,
+        "midground_opacity": float(midground_opacity),
+        "foreground_opacity": float(foreground_opacity),
+        "tint_rgb": [r, g, b],
+    }

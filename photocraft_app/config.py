@@ -31,7 +31,13 @@ PUBLIC_TOOLS = PUBLIC_SYNC_TOOLS + PUBLIC_ASYNC_TOOLS
 class AppConfig:
     service_name: str = "photocraft-mcp-server"
     app_id: str = "photocraft"
-    app_version: str = "0.1.0"
+    app_version: str = "0.1.1"
+    storage_mode: str = "mock"
+    internal_token: str = ""
+    etcd_enable: bool = False
+    etcd_username: str = ""
+    etcd_password: str = ""
+    installation_id: str = ""
     host: str = "0.0.0.0"
     port: int = 8444
     photocraft_cli: str = "photocraft-cli"
@@ -56,7 +62,13 @@ class AppConfig:
         return cls(
             service_name=os.getenv("PHOTOCRAFT_SERVICE_NAME", "photocraft-mcp-server"),
             app_id=os.getenv("PHOTOCRAFT_APP_ID", "photocraft"),
-            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.0"),
+            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.1"),
+            storage_mode=os.getenv("PHOTOCRAFT_STORAGE_MODE", "mock").strip().lower(),
+            internal_token=os.getenv("PHOTOCRAFT_INTERNAL_TOKEN", ""),
+            etcd_enable=os.getenv("PHOTOCRAFT_ETCD_ENABLE", "false").strip().lower() == "true",
+            etcd_username=os.getenv("ETCD_USERNAME", ""),
+            etcd_password=os.getenv("ETCD_PASSWORD", ""),
+            installation_id=os.getenv("PHOTOCRAFT_INSTALLATION_ID", ""),
             host=os.getenv("PHOTOCRAFT_HOST", "0.0.0.0"),
             port=int(os.getenv("PHOTOCRAFT_PORT", "8444")),
             photocraft_cli=os.getenv("PHOTOCRAFT_CLI_PATH", "photocraft-cli"),

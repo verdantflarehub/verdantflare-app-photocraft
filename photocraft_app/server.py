@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +18,19 @@ from .engine_adapter import AdjustmentSpec, EngineAdapter, LayerOverlaySpec
 from .models import IdentityContext, OperationState, PhotoCraftError, SourceRef
 from .operators import (
     apply_local_mesh_warp,
+    apply_sfx_makeup_overlay,
     composite_roi_patch_layer,
     compute_outside_diff,
+    generate_atmosphere_overlays,
     generate_skin_retouch_overlays,
+    inspect_models_volume,
     make_ab_comparison,
     sha256_file,
 )
 from .project_client import LocalMockProjectClient, ProjectStorageClient
-from .registry import build_etcd_registration, build_tool_schemas
+from .registry import build_etcd_registration, build_tool_schemas, start_registrar_from_env
 from .sandbox import task_sandbox
+from .studio_project_client import StudioProjectClient
 
 
 class PhotoCraftService:
@@ -177,12 +182,42 @@ class PhotoCraftService:
                 overlays.append(LayerOverlaySpec("ROIPatchComposite", comp["patch_layer"], "Normal", 1.0))
                 metrics["roi"] = {"roi_box": list(roi_box), "feather_px": comp["feather_px"]}
 
-            elif tool_name in ("photocraft.apply_sfx_makeup", "photocraft.add_atmosphere", "photocraft.export_review"):
-                # Non-destructive baseline adjustment / pass-through layer for deterministic PSD creation
+            elif tool_name == "photocraft.apply_sfx_makeup":
+                sfx_info = apply_sfx_makeup_overlay(
+                    src_local,
+                    sb.write_root,
+                    self.config.assets_root,
+                    asset_name=str(args.get("asset_name", "scar-linear-baseline-512x256.png")),
+                    anchor_region=str(args.get("anchor_region", "cheek")),
+                    normalized_center=args.get("normalized_center"),
+                    normalized_length=float(args.get("normalized_length", 0.22)),
+                    angle_deg=float(args.get("angle_deg", -15.0)),
+                )
+                blend = str(args.get("blend", "Multiply"))
+                opacity = float(args.get("opacity", 0.85))
+                overlays.append(LayerOverlaySpec("SFXMakeupOverlay", sfx_info["sfx_layer"], blend, opacity))
+                metrics["sfx"] = {k: v for k, v in sfx_info.items() if not isinstance(v, Path)}
+
+            elif tool_name == "photocraft.add_atmosphere":
+                tint_arg = args.get("tint_rgb")
+                tint = tint_arg if isinstance(tint_arg, list) and len(tint_arg) == 3 else (210, 224, 240)
+                atmo_info = generate_atmosphere_overlays(
+                    src_local,
+                    sb.write_root,
+                    self.config.assets_root,
+                    midground_opacity=float(args.get("midground_opacity", 0.45)),
+                    foreground_opacity=float(args.get("foreground_opacity", 0.22)),
+                    tint_rgb=tint,
+                )
+                overlays.append(LayerOverlaySpec("AtmosphereMidgroundHaze", atmo_info["midground_layer"], "Screen", 1.0))
+                overlays.append(LayerOverlaySpec("AtmosphereForegroundMist", atmo_info["foreground_layer"], "Screen", 1.0))
+                metrics["atmosphere"] = {k: v for k, v in atmo_info.items() if not isinstance(v, Path)}
+
+            elif tool_name == "photocraft.export_review":
                 adjustments.append(
                     AdjustmentSpec(
                         "layer.newAdjustmentLayer.curves",
-                        {"name": f"{tool_name.split('.')[-1]}_adjust", "points": [[0, 0], [128, 128], [255, 255]]},
+                        {"name": "export_review_adjust", "points": [[0, 0], [128, 128], [255, 255]]},
                     )
                 )
 
@@ -266,12 +301,33 @@ def create_app(
 
     cfg = config or AppConfig.from_env()
     store = OperationStore(cfg.db_path)
-    pclient = project_client or LocalMockProjectClient(cfg.sandbox_root / "_mock_project_store")
+    if project_client is not None:
+        pclient = project_client
+    elif cfg.storage_mode == "studio":
+        pclient = StudioProjectClient(
+            project_url=cfg.project_service_url,
+            artifact_url=cfg.artifact_service_url,
+            internal_token=cfg.internal_token,
+        )
+    else:
+        pclient = LocalMockProjectClient(cfg.sandbox_root / "_mock_project_store")
     service = PhotoCraftService(cfg, store, pclient, engine=engine)
 
-    app = FastAPI(title="VerdantFlare PhotoCraft MCP", version=cfg.app_version)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        registrar = start_registrar_from_env(cfg)
+        _app.state.registrar = registrar
+        try:
+            yield
+        finally:
+            if registrar is not None:
+                registrar.stop()
+            service.stop()
+
+    app = FastAPI(title="VerdantFlare PhotoCraft MCP", version=cfg.app_version, lifespan=lifespan)
     app.state.service = service
     app.state.config = cfg
+    app.state.registrar = None
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
@@ -280,11 +336,16 @@ def create_app(
             "service": cfg.service_name,
             "version": cfg.app_version,
             "engine_version": PHOTOCRAFT_VERSION,
+            "storage_mode": cfg.storage_mode,
         }
 
     @app.get("/internal/registration")
     def internal_registration() -> dict[str, Any]:
-        return build_etcd_registration(cfg)
+        return build_etcd_registration(cfg, installation_id=cfg.installation_id)
+
+    @app.get("/internal/models/status")
+    def internal_models_status() -> dict[str, Any]:
+        return inspect_models_volume(cfg.models_root)
 
     @app.post("/mcp")
     async def mcp_endpoint(

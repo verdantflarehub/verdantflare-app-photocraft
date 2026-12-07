@@ -1,12 +1,21 @@
-"""etcd runtime registration payload aligned with Studio validRegistrationForKey."""
+"""etcd v3 runtime registration & heartbeat keepalive aligned with Studio validRegistrationForKey."""
 
 from __future__ import annotations
 
 import base64
 import json
+import logging
+import os
+import threading
+from datetime import datetime, timezone
 from typing import Any
 
+import httpx
+
 from .config import AppConfig, PUBLIC_TOOLS
+
+logger = logging.getLogger(__name__)
+SERVICES_PREFIX = "/verdantflare/mcp/services/"
 
 
 def build_tool_schemas() -> list[dict[str, Any]]:
@@ -131,23 +140,118 @@ def build_tool_schemas() -> list[dict[str, Any]]:
     ]
 
 
-def build_etcd_registration(config: AppConfig) -> dict[str, Any]:
+def build_etcd_registration(config: AppConfig, installation_id: str = "") -> dict[str, Any]:
+    """Build JSON matching Studio validRegistrationForKey exact field contract."""
     schemas = build_tool_schemas()
     names = [t["name"] for t in schemas]
     assert tuple(names) == PUBLIC_TOOLS, f"Tool schema mismatch: {names}"
-    return {
-        "service": config.service_name,
-        "appId": config.app_id,
-        "version": config.app_version,
+    reg: dict[str, Any] = {
+        "domain": config.app_id,
+        "app_id": config.app_id,
         "endpoint": config.mcp_advertise_url,
-        "healthUrl": config.health_advertise_url,
+        "health_endpoint": config.health_advertise_url,
+        "version": config.app_version,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tools": schemas,
     }
+    if installation_id:
+        reg["installation_id"] = installation_id
+    return reg
 
 
-def build_etcd_v3_put_body(key: str, payload: dict[str, Any]) -> dict[str, str]:
+def build_etcd_v3_put_body(key: str, payload: dict[str, Any], lease_id: int | None = None) -> dict[str, Any]:
     raw_val = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return {
+    body: dict[str, Any] = {
         "key": base64.b64encode(key.encode("utf-8")).decode("ascii"),
         "value": base64.b64encode(raw_val).decode("ascii"),
     }
+    if lease_id is not None:
+        body["lease"] = str(lease_id)
+    return body
+
+
+class EtcdRegistrar:
+    """Background etcd v3 HTTP/JSON registrar with optional auth and 300s lease keepalive."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        username: str = "",
+        password: str = "",
+        installation_id: str = "",
+        ttl_seconds: int = 300,
+    ):
+        self.config = config
+        self.endpoint = config.etcd_endpoints.split(",")[0].strip().rstrip("/")
+        self.username = username
+        self.password = password
+        self.installation_id = installation_id
+        self.ttl_seconds = ttl_seconds
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.last_registered_at: str | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="photocraft-etcd-registrar", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+    def register_once(self) -> bool:
+        key = SERVICES_PREFIX + self.config.app_id
+        payload = build_etcd_registration(self.config, installation_id=self.installation_id)
+        headers: dict[str, str] = {}
+        with httpx.Client(timeout=5.0) as client:
+            if self.username and self.password:
+                auth_resp = client.post(
+                    f"{self.endpoint}/v3/auth/authenticate",
+                    json={"name": self.username, "password": self.password},
+                )
+                auth_resp.raise_for_status()
+                token = auth_resp.json().get("token", "")
+                if token:
+                    headers["Authorization"] = token
+
+            lease_resp = client.post(
+                f"{self.endpoint}/v3/lease/grant",
+                headers=headers,
+                json={"TTL": self.ttl_seconds},
+            )
+            lease_resp.raise_for_status()
+            lease_id = int(lease_resp.json()["ID"])
+
+            put_resp = client.post(
+                f"{self.endpoint}/v3/kv/put",
+                headers=headers,
+                json=build_etcd_v3_put_body(key, payload, lease_id=lease_id),
+            )
+            put_resp.raise_for_status()
+            self.last_registered_at = payload["updated_at"]
+            return True
+
+    def _loop(self) -> None:
+        interval = max(30, self.ttl_seconds // 3)
+        while not self._stop.is_set():
+            try:
+                self.register_once()
+            except Exception as exc:  # pragma: no cover - background resilience
+                logger.warning("etcd registration failed (will retry): %s", exc)
+            self._stop.wait(interval)
+
+
+def start_registrar_from_env(config: AppConfig) -> EtcdRegistrar | None:
+    if os.getenv("PHOTOCRAFT_ETCD_ENABLE", "false").lower() != "true":
+        return None
+    reg = EtcdRegistrar(
+        config=config,
+        username=os.getenv("ETCD_USERNAME", ""),
+        password=os.getenv("ETCD_PASSWORD", ""),
+        installation_id=os.getenv("PHOTOCRAFT_INSTALLATION_ID", ""),
+    )
+    reg.start()
+    return reg
