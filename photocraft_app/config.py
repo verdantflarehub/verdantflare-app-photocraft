@@ -31,7 +31,7 @@ PUBLIC_TOOLS = PUBLIC_SYNC_TOOLS + PUBLIC_ASYNC_TOOLS
 class AppConfig:
     service_name: str = "photocraft-mcp-server"
     app_id: str = "photocraft"
-    app_version: str = "0.1.11"
+    app_version: str = "0.1.12"
     storage_mode: str = "mock"
     internal_token: str = ""
     project_service_token: str = ""
@@ -64,7 +64,7 @@ class AppConfig:
         return cls(
             service_name=os.getenv("PHOTOCRAFT_SERVICE_NAME", "photocraft-mcp-server"),
             app_id=os.getenv("PHOTOCRAFT_APP_ID", "photocraft"),
-            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.11"),
+            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.12"),
             storage_mode=os.getenv("PHOTOCRAFT_STORAGE_MODE", "mock").strip().lower(),
             internal_token=os.getenv("PHOTOCRAFT_INTERNAL_TOKEN", ""),
             project_service_token=os.getenv("PHOTOCRAFT_PROJECT_SERVICE_TOKEN", ""),

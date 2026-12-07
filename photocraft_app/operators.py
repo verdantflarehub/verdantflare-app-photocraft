@@ -179,6 +179,8 @@ def _detect_face_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tu
                 base_options=mp_python.BaseOptions(model_asset_path=str(task_path)),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_faces=1,
+                min_face_detection_confidence=0.15,
+                min_face_presence_confidence=0.15,
             )
             detector = mp_vision.FaceLandmarker.create_from_options(opts)
             _MODEL_CACHE[key] = detector
@@ -211,6 +213,8 @@ def _detect_hand_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tu
                 base_options=mp_python.BaseOptions(model_asset_path=str(task_path)),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_hands=2,
+                min_hand_detection_confidence=0.15,
+                min_hand_presence_confidence=0.15,
             )
             detector = mp_vision.HandLandmarker.create_from_options(opts)
             _MODEL_CACHE[key] = detector
@@ -256,7 +260,7 @@ def _run_selfie_multiclass_matting(rgb: np.ndarray, models_root: Path | None) ->
         if not res.confidence_masks:
             return None
         # Class 0 is background; foreground person probability = 1.0 - background_confidence
-        bg_conf = res.confidence_masks[0].numpy_view().astype(np.float32)
+        bg_conf = np.squeeze(res.confidence_masks[0].numpy_view()).astype(np.float32)
         fg_prob = np.clip(1.0 - bg_conf, 0.0, 1.0)
         h, w, _ = rgb.shape
         if fg_prob.shape[:2] != (h, w):
@@ -306,20 +310,21 @@ def generate_skin_retouch_overlays(
     if landmarks:
         skin_mask = _exclude_facial_features(skin_mask, landmarks)
 
-    # CIE Lab low-frequency chroma evening (preserves L* micro-detail while reducing blotchy a*/b* variance)
+    # True frequency separation: preserve 100% L* micro-detail while evening out blotchy a*/b* chroma
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     l_ch, a_ch, b_ch = lab[..., 0], lab[..., 1], lab[..., 2]
-    chroma_w = 0.28 if strength == "light" else 0.62
-    luma_w = 0.14 if strength == "light" else 0.28
-    a_blur = cv2.GaussianBlur(a_ch, (0, 0), 22.0)
-    b_blur = cv2.GaussianBlur(b_ch, (0, 0), 22.0)
-    l_smooth = cv2.bilateralFilter(l_ch.astype(np.uint8), d=0, sigmaColor=16 if strength == "light" else 26, sigmaSpace=6 if strength == "light" else 9).astype(np.float32)
+    skin_bool = skin_mask > 127
+    a_mean = float(a_ch[skin_bool].mean()) if skin_bool.any() else 128.0
+    b_mean = float(b_ch[skin_bool].mean()) if skin_bool.any() else 128.0
+    a_target = 0.5 * cv2.GaussianBlur(a_ch, (0, 0), 24.0) + 0.5 * a_mean
+    b_target = 0.5 * cv2.GaussianBlur(b_ch, (0, 0), 24.0) + 0.5 * b_mean
+    chroma_w = 0.18 if strength == "light" else 0.42
 
     lab_even = np.stack(
         [
-            l_ch * (1.0 - luma_w) + l_smooth * luma_w,
-            a_ch * (1.0 - chroma_w) + a_blur * chroma_w,
-            b_ch * (1.0 - chroma_w) + b_blur * chroma_w,
+            l_ch,
+            a_ch * (1.0 - chroma_w) + a_target * chroma_w,
+            b_ch * (1.0 - chroma_w) + b_target * chroma_w,
         ],
         axis=-1,
     )
