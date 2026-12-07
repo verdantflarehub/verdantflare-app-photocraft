@@ -19,7 +19,7 @@ RUN set -eux; \
     photocraft-cli --version
 
 WORKDIR /app
-COPY pyproject.toml VERSION README.md ./
+COPY pyproject.toml VERSION ./
 COPY photocraft_app ./photocraft_app
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir .
 
