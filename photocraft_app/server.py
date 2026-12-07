@@ -23,6 +23,7 @@ from .operators import (
     composite_roi_patch_layer,
     compute_outside_diff,
     generate_atmosphere_overlays,
+    generate_makeup_highlight_overlay,
     generate_skin_retouch_overlays,
     inspect_models_volume,
     make_ab_comparison,
@@ -137,25 +138,43 @@ class PhotoCraftService:
             if tool_name == "photocraft.portrait_retouch":
                 strength = str(args.get("strength", "medium"))
                 add_pores = bool(args.get("add_pores", True))
-                skin_info = generate_skin_retouch_overlays(src_local, sb.write_root, strength=strength, add_pores=add_pores)
+                skin_info = generate_skin_retouch_overlays(
+                    src_local, sb.write_root, strength=strength, add_pores=add_pores, models_root=self.config.models_root
+                )
+                overlays.append(LayerOverlaySpec("SkinMask", skin_info["skin_mask_path"], "Normal", 1.0, visible=False))
                 overlays.append(LayerOverlaySpec("SkinLowFreqEven", skin_info["low_freq_layer"], "Normal", 1.0))
                 if add_pores:
-                    overlays.append(LayerOverlaySpec("SkinHighFreqPores", skin_info["pore_layer"], "SoftLight", 0.35))
+                    overlays.append(LayerOverlaySpec("SkinHighFreqPores", skin_info["pore_layer"], "SoftLight", 0.45))
                 metrics["skin"] = {k: v for k, v in skin_info.items() if not isinstance(v, Path)}
                 if args.get("control_points"):
                     warp_info = apply_local_mesh_warp(src_local, sb.write_root, args["control_points"])
                     overlays.append(LayerOverlaySpec("LocalMeshWarp", warp_info["warp_layer"], "Normal", 1.0))
                     metrics["warp"] = {k: v for k, v in warp_info.items() if not isinstance(v, Path)}
+                if args.get("highlights"):
+                    hl_intensity = float(args.get("highlight_intensity", 0.40))
+                    hl_info = generate_makeup_highlight_overlay(
+                        src_local, sb.write_root, models_root=self.config.models_root, intensity=hl_intensity
+                    )
+                    overlays.append(LayerOverlaySpec("MakeupHighlight", hl_info["highlight_layer"], "Screen", 1.0))
+                    metrics["highlight"] = {k: v for k, v in hl_info.items() if not isinstance(v, Path)}
 
             elif tool_name == "photocraft.color_grade":
-                g_sat = float(args.get("greens_saturation", 30.0))
-                g_light = float(args.get("greens_lightness", 4.0))
-                adjustments.append(
-                    AdjustmentSpec(
-                        "layer.newAdjustmentLayer.hueSaturation",
-                        {"name": "GreenBoost", "greens": {"hue": 0, "saturation": g_sat, "lightness": g_light}},
+                has_explicit_other = bool(args.get("lut_preset") or args.get("curves") or args.get("color_balance"))
+                g_sat = float(args.get("greens_saturation", 0.0 if has_explicit_other else 30.0))
+                g_light = float(args.get("greens_lightness", 0.0 if has_explicit_other else 4.0))
+                if g_sat != 0.0 or g_light != 0.0:
+                    adjustments.append(
+                        AdjustmentSpec(
+                            "layer.newAdjustmentLayer.hueSaturation",
+                            {"name": "GreenBoost", "greens": {"hue": 0, "saturation": g_sat, "lightness": g_light}},
+                        )
                     )
-                )
+                if isinstance(args.get("color_balance"), dict):
+                    cb_params = {"name": "ColorBalance", **args["color_balance"]}
+                    adjustments.append(AdjustmentSpec("layer.newAdjustmentLayer.colorBalance", cb_params))
+                if isinstance(args.get("curves"), dict):
+                    cv_params = {"name": "CrossShotCurves", **args["curves"]}
+                    adjustments.append(AdjustmentSpec("layer.newAdjustmentLayer.curves", cv_params))
                 lut_preset = args.get("lut_preset")
                 if lut_preset:
                     adjustments.append(
@@ -193,6 +212,7 @@ class PhotoCraftService:
                     normalized_center=args.get("normalized_center"),
                     normalized_length=float(args.get("normalized_length", 0.22)),
                     angle_deg=float(args.get("angle_deg", -15.0)),
+                    models_root=self.config.models_root,
                 )
                 blend = str(args.get("blend", "Multiply"))
                 opacity = float(args.get("opacity", 0.85))
@@ -209,8 +229,10 @@ class PhotoCraftService:
                     midground_opacity=float(args.get("midground_opacity", 0.45)),
                     foreground_opacity=float(args.get("foreground_opacity", 0.22)),
                     tint_rgb=tint,
+                    models_root=self.config.models_root,
                 )
                 overlays.append(LayerOverlaySpec("AtmosphereMidgroundHaze", atmo_info["midground_layer"], "Screen", 1.0))
+                overlays.append(LayerOverlaySpec("SubjectCutout", atmo_info["subject_cutout_layer"], "Normal", 1.0))
                 overlays.append(LayerOverlaySpec("AtmosphereForegroundMist", atmo_info["foreground_layer"], "Screen", 1.0))
                 metrics["atmosphere"] = {k: v for k, v in atmo_info.items() if not isinstance(v, Path)}
 

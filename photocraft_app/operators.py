@@ -157,37 +157,185 @@ def build_skin_mask_cpu(rgb: np.ndarray) -> np.ndarray:
     return mask
 
 
+_MODEL_CACHE: dict[str, Any] = {}
+
+
+def _detect_face_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tuple[float, float]] | None:
+    """Detect 478 MediaPipe Face Landmarker points in pixel coords using local CPU .task file."""
+    if models_root is None:
+        return None
+    task_path = models_root / "face_landmarker.task"
+    if not task_path.is_file():
+        return None
+    try:
+        import mediapipe as mp  # type: ignore
+        from mediapipe.tasks import python as mp_python  # type: ignore
+        from mediapipe.tasks.python import vision as mp_vision  # type: ignore
+
+        key = f"face:{task_path}"
+        detector = _MODEL_CACHE.get(key)
+        if detector is None:
+            opts = mp_vision.FaceLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(task_path)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                num_faces=1,
+            )
+            detector = mp_vision.FaceLandmarker.create_from_options(opts)
+            _MODEL_CACHE[key] = detector
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+        res = detector.detect(mp_img)
+        if not res.face_landmarks:
+            return None
+        h, w, _ = rgb.shape
+        return [(lm.x * w, lm.y * h) for lm in res.face_landmarks[0]]
+    except Exception:
+        return None
+
+
+def _detect_hand_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tuple[float, float]] | None:
+    """Detect 21 MediaPipe Hand Landmarker points in pixel coords using local CPU .task file."""
+    if models_root is None:
+        return None
+    task_path = models_root / "hand_landmarker.task"
+    if not task_path.is_file():
+        return None
+    try:
+        import mediapipe as mp  # type: ignore
+        from mediapipe.tasks import python as mp_python  # type: ignore
+        from mediapipe.tasks.python import vision as mp_vision  # type: ignore
+
+        key = f"hand:{task_path}"
+        detector = _MODEL_CACHE.get(key)
+        if detector is None:
+            opts = mp_vision.HandLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(task_path)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                num_hands=2,
+            )
+            detector = mp_vision.HandLandmarker.create_from_options(opts)
+            _MODEL_CACHE[key] = detector
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+        res = detector.detect(mp_img)
+        if not res.hand_landmarks:
+            return None
+        h, w, _ = rgb.shape
+        # Pick largest visible hand (by wrist->middle_mcp length) for determinism
+        best = max(
+            res.hand_landmarks,
+            key=lambda hlm: (hlm[9].x - hlm[0].x) ** 2 + (hlm[9].y - hlm[0].y) ** 2,
+        )
+        return [(lm.x * w, lm.y * h) for lm in best]
+    except Exception:
+        return None
+
+
+def _run_birefnet_matting(rgb: np.ndarray, models_root: Path | None) -> np.ndarray | None:
+    """Run local CPU BiRefNet portrait matting FP16 ONNX model -> float32 alpha mask [0..1]."""
+    if models_root is None:
+        return None
+    onnx_path = models_root / "birefnet_portrait_fp16.onnx"
+    if not onnx_path.is_file():
+        return None
+    try:
+        import onnxruntime as ort  # type: ignore
+
+        key = f"birefnet:{onnx_path}"
+        sess = _MODEL_CACHE.get(key)
+        if sess is None:
+            sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            _MODEL_CACHE[key] = sess
+        inp = sess.get_inputs()[0]
+        h, w, _ = rgb.shape
+        size = 1024
+        if len(inp.shape) == 4 and isinstance(inp.shape[2], int) and inp.shape[2] > 0:
+            size = int(inp.shape[2])
+        resized = cv2.resize(rgb, (size, size), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        norm = (resized - mean) / std
+        tensor = np.transpose(norm, (2, 0, 1))[None, ...]
+        if "float16" in str(inp.type).lower():
+            tensor = tensor.astype(np.float16)
+        out = sess.run(None, {inp.name: tensor})[-1]
+        logits = np.squeeze(out).astype(np.float32)
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -20.0, 20.0)))
+        alpha = cv2.resize(probs, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(alpha, 0.0, 1.0)
+    except Exception:
+        return None
+
+
+def _exclude_facial_features(skin_mask: np.ndarray, landmarks: list[tuple[float, float]]) -> np.ndarray:
+    """Zero out eyes, eyebrows, lips, and nostrils from skin mask to protect sharpness & identity."""
+    mask = skin_mask.copy()
+    groups = [
+        # Left eye, Right eye
+        [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+        [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398],
+        # Left eyebrow, Right eyebrow
+        [70, 63, 105, 66, 107, 55, 65, 52, 53, 46],
+        [300, 293, 334, 296, 336, 285, 295, 282, 283, 276],
+        # Outer lips
+        [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185],
+    ]
+    ex = np.zeros_like(mask)
+    for idxs in groups:
+        pts = np.array([[int(round(landmarks[i][0])), int(round(landmarks[i][1]))] for i in idxs if i < len(landmarks)], dtype=np.int32)
+        if len(pts) >= 3:
+            cv2.fillPoly(ex, [pts], 255)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    ex = cv2.dilate(ex, k, iterations=1)
+    mask[ex > 0] = 0
+    return mask
+
+
 def generate_skin_retouch_overlays(
     src_path: Path,
     out_dir: Path,
     strength: str = "medium",
     add_pores: bool = True,
     seed: int = 42,
+    models_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Generate non-destructive low-frequency skin-evening layer and high-frequency real pore layer."""
+    """Generate non-destructive skin mask, CIE Lab low-freq skin-evening layer, and high-freq pore layer."""
     rgb = np.asarray(Image.open(src_path).convert("RGB"), dtype=np.uint8)
     h, w, _ = rgb.shape
     skin_mask = build_skin_mask_cpu(rgb)
-    alpha = (skin_mask.astype(np.float32) / 255.0)[..., None]
+    landmarks = _detect_face_landmarks(rgb, models_root)
+    if landmarks:
+        skin_mask = _exclude_facial_features(skin_mask, landmarks)
 
-    # Frequency separation: low-frequency smoothing inside skin mask
-    sigma = 6.0 if strength == "light" else 10.0
-    blend_w = 0.35 if strength == "light" else 0.65
-    low_smooth = cv2.bilateralFilter(rgb, d=0, sigmaColor=28 if strength == "light" else 42, sigmaSpace=sigma)
+    # CIE Lab low-frequency chroma evening (preserves L* micro-detail while reducing blotchy a*/b* variance)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    l_ch, a_ch, b_ch = lab[..., 0], lab[..., 1], lab[..., 2]
+    chroma_w = 0.28 if strength == "light" else 0.62
+    luma_w = 0.14 if strength == "light" else 0.28
+    a_blur = cv2.GaussianBlur(a_ch, (0, 0), 22.0)
+    b_blur = cv2.GaussianBlur(b_ch, (0, 0), 22.0)
+    l_smooth = cv2.bilateralFilter(l_ch.astype(np.uint8), d=0, sigmaColor=16 if strength == "light" else 26, sigmaSpace=6 if strength == "light" else 9).astype(np.float32)
+
+    lab_even = np.stack(
+        [
+            l_ch * (1.0 - luma_w) + l_smooth * luma_w,
+            a_ch * (1.0 - chroma_w) + a_blur * chroma_w,
+            b_ch * (1.0 - chroma_w) + b_blur * chroma_w,
+        ],
+        axis=-1,
+    )
+    rgb_even = cv2.cvtColor(np.clip(lab_even, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
 
     low_rgba = np.zeros((h, w, 4), dtype=np.uint8)
-    low_rgba[..., :3] = low_smooth
-    low_rgba[..., 3] = np.clip(skin_mask.astype(np.float32) * blend_w, 0, 255).astype(np.uint8)
+    low_rgba[..., :3] = rgb_even
+    low_rgba[..., 3] = skin_mask
     low_path = out_dir / "skin_low_freq_even.png"
     Image.fromarray(low_rgba, mode="RGBA").save(low_path)
 
-    # High-frequency micro-pore texture layer (neutral 128 + fine deterministic grain inside skin)
+    # High-frequency micro-pore texture layer (neutral 128 + fine deterministic band-pass grain strictly inside skin)
     rng = np.random.default_rng(seed)
-    pore_amp = 4.5 if strength == "light" else 7.5
+    pore_amp = 6.5 if strength == "light" else 10.5
     noise = rng.normal(0.0, pore_amp, size=(h, w)).astype(np.float32)
-    # Band-pass to mimic fine skin pores rather than salt-and-pepper noise
     pore_tex = cv2.GaussianBlur(noise, (3, 3), 0.7) - cv2.GaussianBlur(noise, (9, 9), 2.2)
-    pore_gray = np.clip(128.0 + pore_tex * 3.0, 0, 255).astype(np.uint8)
+    pore_gray = np.clip(128.0 + pore_tex * 3.2, 0, 255).astype(np.uint8)
     pore_rgba = np.zeros((h, w, 4), dtype=np.uint8)
     pore_rgba[..., 0] = pore_gray
     pore_rgba[..., 1] = pore_gray
@@ -196,8 +344,13 @@ def generate_skin_retouch_overlays(
     pore_path = out_dir / "skin_high_freq_pores.png"
     Image.fromarray(pore_rgba, mode="RGBA").save(pore_path)
 
+    mask_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    mask_rgba[..., 0] = skin_mask
+    mask_rgba[..., 1] = skin_mask
+    mask_rgba[..., 2] = skin_mask
+    mask_rgba[..., 3] = 255
     mask_path = out_dir / "skin_mask.png"
-    Image.fromarray(skin_mask, mode="L").save(mask_path)
+    Image.fromarray(mask_rgba, mode="RGBA").save(mask_path)
 
     return {
         "low_freq_layer": low_path,
@@ -205,6 +358,70 @@ def generate_skin_retouch_overlays(
         "skin_mask_path": mask_path,
         "skin_coverage_pct": round(float((skin_mask > 127).mean() * 100.0), 2),
         "strength": strength,
+        "landmarks_detected": bool(landmarks),
+    }
+
+
+def generate_makeup_highlight_overlay(
+    src_path: Path,
+    out_dir: Path,
+    models_root: Path | None = None,
+    intensity: float = 0.40,
+) -> dict[str, Any]:
+    """Generate facial makeup highlights (nose bridge, cheekbones, cupid's bow, eye catchlights) clipped to face+neck."""
+    rgb = np.asarray(Image.open(src_path).convert("RGB"), dtype=np.uint8)
+    h, w, _ = rgb.shape
+    skin_mask = build_skin_mask_cpu(rgb)
+    landmarks = _detect_face_landmarks(rgb, models_root)
+
+    # Face + neck clipping mask
+    clip_mask = skin_mask.copy()
+    hl = np.zeros((h, w), dtype=np.float32)
+
+    if landmarks and len(landmarks) >= 468:
+        # Include face oval in clip mask so eye catchlights & cupid's bow sit strictly inside face+neck
+        oval_idx = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109]
+        oval_pts = np.array([[int(round(landmarks[i][0])), int(round(landmarks[i][1]))] for i in oval_idx], dtype=np.int32)
+        cv2.fillPoly(clip_mask, [oval_pts], 255)
+        fw = max(20.0, float(oval_pts[:, 0].max() - oval_pts[:, 0].min()))
+
+        # Nose bridge (6 -> 197 -> 195 -> 5 -> 4)
+        nose_pts = np.array([[int(round(landmarks[i][0])), int(round(landmarks[i][1]))] for i in (6, 197, 195, 5, 4)], dtype=np.int32)
+        cv2.polylines(hl, [nose_pts], False, 0.85, thickness=max(3, int(fw * 0.035)), lineType=cv2.LINE_AA)
+        # Cheekbones (left 116/117/118, right 345/346/347)
+        for idx in (117, 118, 346, 347):
+            cx, cy = int(round(landmarks[idx][0])), int(round(landmarks[idx][1]))
+            cv2.circle(hl, (cx, cy), max(4, int(fw * 0.055)), 0.65, -1, lineType=cv2.LINE_AA)
+        # Cupid's bow (0)
+        cx, cy = int(round(landmarks[0][0])), int(round(landmarks[0][1]))
+        cv2.circle(hl, (cx, cy), max(3, int(fw * 0.025)), 0.80, -1, lineType=cv2.LINE_AA)
+        # Eye catchlights (left iris center ~468 or midpoint 33/133, right ~473 or 362/263)
+        for a, b in ((33, 133), (362, 263)):
+            ex = int(round((landmarks[a][0] + landmarks[b][0]) * 0.5))
+            ey = int(round((landmarks[a][1] + landmarks[b][1]) * 0.5))
+            cv2.circle(hl, (ex, ey), max(2, int(fw * 0.015)), 0.95, -1, lineType=cv2.LINE_AA)
+        hl = cv2.GaussianBlur(hl, (0, 0), max(2.0, fw * 0.025))
+    else:
+        ys, xs = np.where(clip_mask > 127)
+        if len(xs) > 0:
+            cx, cy = int(xs.mean()), int(ys.mean())
+            cv2.circle(hl, (cx, cy), max(8, min(w, h) // 20), 0.7, -1)
+            hl = cv2.GaussianBlur(hl, (0, 0), 8.0)
+
+    # Strictly zero outside face+neck clip_mask
+    hl[clip_mask == 0] = 0.0
+    alpha = np.clip(hl * float(intensity) * 255.0, 0, 255).astype(np.uint8)
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    rgba[..., 0] = 255
+    rgba[..., 1] = 248
+    rgba[..., 2] = 238
+    rgba[..., 3] = alpha
+    out_path = out_dir / "makeup_highlight_layer.png"
+    Image.fromarray(rgba, mode="RGBA").save(out_path, format="PNG")
+    return {
+        "highlight_layer": out_path,
+        "nonzero_pixels": int((alpha > 0).sum()),
+        "landmarks_detected": bool(landmarks),
     }
 
 
@@ -335,22 +552,12 @@ def apply_sfx_makeup_overlay(
     normalized_length: float = 0.22,
     angle_deg: float = -15.0,
     seed: int = 42,
+    models_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Place a deterministic landmark/region-anchored scar or cut SFX overlay onto a full-canvas RGBA layer."""
+    """Place a deterministic landmark-anchored scar or cut SFX overlay onto a full-canvas RGBA layer."""
     base = Image.open(src_path).convert("RGB")
+    rgb = np.asarray(base, dtype=np.uint8)
     bw, bh = base.size
-
-    default_centers = {
-        "cheek": (0.56, 0.48),
-        "hand_back": (0.50, 0.65),
-        "forehead": (0.50, 0.28),
-    }
-    if normalized_center and len(normalized_center) == 2:
-        nx, ny = float(normalized_center[0]), float(normalized_center[1])
-    else:
-        nx, ny = default_centers.get(anchor_region, (0.52, 0.50))
-    nx = max(0.05, min(0.95, nx))
-    ny = max(0.05, min(0.95, ny))
 
     safe_name = Path(asset_name).name
     asset_path = assets_root / "sfx" / safe_name
@@ -361,15 +568,71 @@ def apply_sfx_makeup_overlay(
         stamp = _generate_procedural_scar_rgba(seed=seed)
         asset_source = "procedural_fallback"
 
-    target_w = max(16, int(min(bw, bh) * max(0.05, min(0.6, float(normalized_length)))))
+    anchor_method = "image_fallback"
+    scale_px = float(min(bw, bh))
+    rot_deg = float(angle_deg)
+    cx_f, cy_f = bw * 0.52, bh * 0.50
+
+    if anchor_region in ("cheek", "face"):
+        flm = _detect_face_landmarks(rgb, models_root)
+        if flm and len(flm) >= 380:
+            # Left eye center (33, 133) and Right eye center (362, 263) -> IPD local basis
+            le = np.array([(flm[33][0] + flm[133][0]) * 0.5, (flm[33][1] + flm[133][1]) * 0.5], dtype=np.float64)
+            re = np.array([(flm[362][0] + flm[263][0]) * 0.5, (flm[362][1] + flm[263][1]) * 0.5], dtype=np.float64)
+            vec = re - le
+            ipd = float(np.linalg.norm(vec))
+            if ipd > 10.0:
+                ex = vec / ipd
+                ey = np.array([-ex[1], ex[0]], dtype=np.float64)
+                origin = (le + re) * 0.5
+                # Default cheek center in IPD coords: u=+0.45 (right cheek), v=+0.75 (below eye line)
+                u, v = (float(normalized_center[0]), float(normalized_center[1])) if (normalized_center and len(normalized_center) == 2) else (0.45, 0.75)
+                pt = origin + u * ipd * ex + v * ipd * ey
+                cx_f, cy_f = float(pt[0]), float(pt[1])
+                scale_px = ipd
+                rot_deg = float(angle_deg) - float(np.degrees(np.arctan2(ex[1], ex[0])))
+                anchor_method = "mediapipe_face_ipd"
+
+    elif anchor_region in ("hand", "hand_back"):
+        hlm = _detect_hand_landmarks(rgb, models_root)
+        if hlm and len(hlm) >= 21:
+            p0 = np.array(hlm[0], dtype=np.float64)   # WRIST
+            p5 = np.array(hlm[5], dtype=np.float64)   # INDEX_FINGER_MCP
+            p9 = np.array(hlm[9], dtype=np.float64)   # MIDDLE_FINGER_MCP
+            p17 = np.array(hlm[17], dtype=np.float64) # PINKY_MCP
+            hand_w = float(np.linalg.norm(p5 - p17))
+            axis_y = p9 - p0
+            axis_y_len = float(np.linalg.norm(axis_y))
+            if hand_w > 8.0 and axis_y_len > 8.0:
+                ey = axis_y / axis_y_len
+                ex = np.array([ey[1], -ey[0]], dtype=np.float64)
+                origin = (p0 + p5 + p9 + p17) * 0.25
+                u, v = (float(normalized_center[0]), float(normalized_center[1])) if (normalized_center and len(normalized_center) == 2) else (0.0, 0.0)
+                pt = origin + u * hand_w * ex + v * hand_w * ey
+                cx_f, cy_f = float(pt[0]), float(pt[1])
+                scale_px = hand_w
+                rot_deg = float(angle_deg) - float(np.degrees(np.arctan2(ex[1], ex[0])))
+                anchor_method = "mediapipe_hand_width"
+
+    if anchor_method == "image_fallback":
+        default_centers = {"cheek": (0.56, 0.48), "hand": (0.50, 0.65), "hand_back": (0.50, 0.65), "forehead": (0.50, 0.28)}
+        if normalized_center and len(normalized_center) == 2:
+            nx, ny = float(normalized_center[0]), float(normalized_center[1])
+        else:
+            nx, ny = default_centers.get(anchor_region, (0.52, 0.50))
+        nx = max(0.05, min(0.95, nx))
+        ny = max(0.05, min(0.95, ny))
+        cx_f, cy_f = nx * bw, ny * bh
+
+    target_w = max(16, int(round(scale_px * max(0.05, min(1.5, float(normalized_length))))))
     aspect = stamp.height / max(1, stamp.width)
-    target_h = max(8, int(target_w * aspect))
+    target_h = max(8, int(round(target_w * aspect)))
     stamp = stamp.resize((target_w, target_h), Image.Resampling.LANCZOS)
-    stamp = stamp.rotate(float(angle_deg), resample=Image.Resampling.BICUBIC, expand=True)
+    stamp = stamp.rotate(rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
 
     canvas = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-    px = int(nx * bw - stamp.width / 2)
-    py = int(ny * bh - stamp.height / 2)
+    px = int(round(cx_f - stamp.width / 2))
+    py = int(round(cy_f - stamp.height / 2))
     canvas.alpha_composite(stamp, dest=(px, py))
 
     out_path = out_dir / "sfx_makeup_layer.png"
@@ -377,8 +640,10 @@ def apply_sfx_makeup_overlay(
     return {
         "sfx_layer": out_path,
         "anchor_region": anchor_region,
+        "anchor_method": anchor_method,
+        "scale_px": round(scale_px, 2),
         "asset_source": asset_source,
-        "center_px": [int(nx * bw), int(ny * bh)],
+        "center_px": [int(round(cx_f)), int(round(cy_f))],
         "stamp_size": [stamp.width, stamp.height],
     }
 
@@ -406,8 +671,9 @@ def generate_atmosphere_overlays(
     foreground_opacity: float = 0.22,
     tint_rgb: list[int] | tuple[int, int, int] = (210, 224, 240),
     seed: int = 42,
+    models_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Generate depth-aware midground haze (behind subject) and foreground edge mist RGBA layers."""
+    """Generate depth-aware midground haze (behind subject), subject cutout, and foreground edge mist (zero over face)."""
     rgb = np.asarray(Image.open(src_path).convert("RGB"), dtype=np.uint8)
     bh, bw, _ = rgb.shape
 
@@ -420,40 +686,74 @@ def generate_atmosphere_overlays(
         density = _generate_procedural_haze_gray(bw, bh, seed=seed)
         smoke_source = "procedural_fallback"
 
-    # Approximate foreground subject mask (skin + central silhouette prior) so midground haze sits behind subject
-    skin_m = build_skin_mask_cpu(rgb).astype(np.float32) / 255.0
+    # Subject matting: prefer BiRefNet ONNX CPU, fallback to skin + central silhouette prior
+    biref = _run_birefnet_matting(rgb, models_root)
     yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
     rx = ((xx - bw * 0.5) / max(1.0, bw * 0.28)) ** 2
     ry = ((yy - bh * 0.55) / max(1.0, bh * 0.42)) ** 2
     center_prior = np.clip(1.0 - (rx + ry), 0.0, 1.0)
-    subject_mask = np.clip(np.maximum(skin_m, center_prior * 0.85), 0.0, 1.0)
+    if biref is not None:
+        subject_mask = biref
+        matting_method = "birefnet_portrait_fp16_cpu"
+    else:
+        skin_m = build_skin_mask_cpu(rgb).astype(np.float32) / 255.0
+        subject_mask = np.clip(np.maximum(skin_m, center_prior * 0.85), 0.0, 1.0)
+        matting_method = "skin_center_prior_fallback"
     bg_mask = 1.0 - subject_mask
 
+    # Face bounding box for strict face-clearance (mean smoke effective opacity <= 0.05)
+    flm = _detect_face_landmarks(rgb, models_root)
+    if flm:
+        xs = [p[0] for p in flm]
+        ys = [p[1] for p in flm]
+        fx1, fy1 = max(0, int(min(xs) - 16)), max(0, int(min(ys) - 16))
+        fx2, fy2 = min(bw, int(max(xs) + 16)), min(bh, int(max(ys) + 16))
+    else:
+        fx1, fy1, fx2, fy2 = int(bw * 0.25), int(bh * 0.10), int(bw * 0.75), int(bh * 0.45)
+
+    face_clear = np.ones((bh, bw), dtype=np.float32)
+    face_clear[fy1:fy2, fx1:fx2] = 0.0
+    face_clear = cv2.GaussianBlur(face_clear, (0, 0), 12.0)
+    face_clear[fy1:fy2, fx1:fx2] = 0.0
+
     r, g, b = (int(tint_rgb[0]), int(tint_rgb[1]), int(tint_rgb[2]))
-    mid_alpha = np.clip(density * bg_mask * float(midground_opacity) * 255.0, 0, 255).astype(np.uint8)
+    mid_alpha_f = np.clip(density * bg_mask * float(midground_opacity), 0.0, 1.0)
     mid_rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
     mid_rgba[..., 0] = r
     mid_rgba[..., 1] = g
     mid_rgba[..., 2] = b
-    mid_rgba[..., 3] = mid_alpha
+    mid_rgba[..., 3] = np.clip(mid_alpha_f * 255.0, 0, 255).astype(np.uint8)
     mid_path = out_dir / "atmosphere_midground_haze.png"
     Image.fromarray(mid_rgba, mode="RGBA").save(mid_path, format="PNG")
 
-    # Foreground edge mist strongest near lower/outer frame edges
+    # Independent subject cutout layer placed ABOVE midground haze and BELOW foreground mist
+    subj_rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
+    subj_rgba[..., :3] = rgb
+    subj_rgba[..., 3] = np.clip(subject_mask * 255.0, 0, 255).astype(np.uint8)
+    subj_path = out_dir / "atmosphere_subject_cutout.png"
+    Image.fromarray(subj_rgba, mode="RGBA").save(subj_path, format="PNG")
+
+    # Foreground edge mist strongest near lower/outer edges, strictly zeroed in face box
     edge_grad = np.clip((yy / max(1.0, bh)) * 0.7 + (1.0 - center_prior) * 0.3, 0.0, 1.0)
-    fg_alpha = np.clip(density * edge_grad * float(foreground_opacity) * 255.0, 0, 255).astype(np.uint8)
+    fg_alpha_f = np.clip(density * edge_grad * face_clear * float(foreground_opacity), 0.0, 1.0)
     fg_rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
     fg_rgba[..., 0] = r
     fg_rgba[..., 1] = g
     fg_rgba[..., 2] = b
-    fg_rgba[..., 3] = fg_alpha
+    fg_rgba[..., 3] = np.clip(fg_alpha_f * 255.0, 0, 255).astype(np.uint8)
     fg_path = out_dir / "atmosphere_foreground_mist.png"
     Image.fromarray(fg_rgba, mode="RGBA").save(fg_path, format="PNG")
 
+    face_smoke_mean = float(fg_alpha_f[fy1:fy2, fx1:fx2].mean()) if (fy2 > fy1 and fx2 > fx1) else 0.0
+
     return {
         "midground_layer": mid_path,
+        "subject_cutout_layer": subj_path,
         "foreground_layer": fg_path,
         "smoke_source": smoke_source,
+        "matting_method": matting_method,
+        "face_box": [fx1, fy1, fx2, fy2],
+        "face_box_smoke_opacity_mean": round(face_smoke_mean, 5),
         "midground_opacity": float(midground_opacity),
         "foreground_opacity": float(foreground_opacity),
         "tint_rgb": [r, g, b],

@@ -22,6 +22,7 @@ class LayerOverlaySpec:
     blend: str = "Normal"
     opacity: float = 1.0
     clipped: bool = False
+    visible: bool = True
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,16 @@ class EngineAdapter:
         overlays: list[LayerOverlaySpec] | None = None,
         adjustments: list[AdjustmentSpec] | None = None,
     ) -> dict[str, Any]:
-        args: list[str] = [self.cli_path, "run", "--no-gpu", str(base_image)]
+        # Materialize a lossless PNG copy when source bytes are JPEG-encoded (even with .png suffix)
+        # so PhotoCraft CLI and Pillow decode bit-identical RGB base pixels (reversibility_max_diff == 0).
+        engine_base = base_image
+        with Image.open(base_image) as im:
+            if im.format != "PNG":
+                lossless_base = out_psd.parent / "_base_lossless.png"
+                im.convert("RGB").save(lossless_base, format="PNG")
+                engine_base = lossless_base
+
+        args: list[str] = [self.cli_path, "run", "--no-gpu", str(engine_base)]
         for ov in overlays or []:
             args.extend(
                 [
@@ -89,7 +99,7 @@ class EngineAdapter:
                             "blend": ov.blend,
                             "opacity": float(max(0.0, min(1.0, ov.opacity))),
                             "clipped": bool(ov.clipped),
-                            "visible": True,
+                            "visible": bool(ov.visible),
                         }
                     ),
                 ]
