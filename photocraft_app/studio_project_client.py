@@ -105,14 +105,14 @@ class StudioProjectClient:
                 if ref.source_file_id and (f.get("file_id") == ref.source_file_id or f.get("path") == ref.source_file_id):
                     matched = f
                     break
-                content = f.get("content") or {}
+                content = f.get("content_ref") or f.get("content") or {}
                 if ref.source_artifact_id and content.get("artifact_id") == ref.source_artifact_id:
                     matched = f
                     break
             if matched is None:
                 raise PhotoCraftError("ASSET_NOT_FOUND", "Referenced project file or artifact not found in manifest", 404)
 
-            content_ref = matched.get("content") or {}
+            content_ref = matched.get("content_ref") or matched.get("content") or {}
             store_id = str(content_ref.get("store_id") or "")
             art_id = str(content_ref.get("artifact_id") or "")
             ver_id = str(content_ref.get("version_id") or "")
