@@ -31,9 +31,11 @@ PUBLIC_TOOLS = PUBLIC_SYNC_TOOLS + PUBLIC_ASYNC_TOOLS
 class AppConfig:
     service_name: str = "photocraft-mcp-server"
     app_id: str = "photocraft"
-    app_version: str = "0.1.4"
+    app_version: str = "0.1.5"
     storage_mode: str = "mock"
     internal_token: str = ""
+    project_service_token: str = ""
+    artifact_service_token: str = ""
     etcd_enable: bool = False
     etcd_username: str = ""
     etcd_password: str = ""
@@ -45,7 +47,7 @@ class AppConfig:
     models_root: Path = Path("/models")
     assets_root: Path = Path("/assets")
     db_path: Path = Path("/data/photocraft/operations.db")
-    project_service_url: str = "https://studio-project.verdantflare-station.svc.cluster.local:8095"
+    project_service_url: str = "https://app-project.verdantflare-app.svc.cluster.local:8443"
     artifact_service_url: str = "https://artifact.verdantflare-station.svc.cluster.local:8094"
     etcd_endpoints: str = "http://etcd.verdantflare-station.svc.cluster.local:2379"
     mcp_advertise_url: str = "http://photocraft-mcp-server.verdantflare-app.svc.cluster.local:8444/mcp"
@@ -62,9 +64,11 @@ class AppConfig:
         return cls(
             service_name=os.getenv("PHOTOCRAFT_SERVICE_NAME", "photocraft-mcp-server"),
             app_id=os.getenv("PHOTOCRAFT_APP_ID", "photocraft"),
-            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.4"),
+            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.5"),
             storage_mode=os.getenv("PHOTOCRAFT_STORAGE_MODE", "mock").strip().lower(),
             internal_token=os.getenv("PHOTOCRAFT_INTERNAL_TOKEN", ""),
+            project_service_token=os.getenv("PHOTOCRAFT_PROJECT_SERVICE_TOKEN", ""),
+            artifact_service_token=os.getenv("PHOTOCRAFT_ARTIFACT_SERVICE_TOKEN", ""),
             etcd_enable=os.getenv("PHOTOCRAFT_ETCD_ENABLE", "false").strip().lower() == "true",
             etcd_username=os.getenv("ETCD_USERNAME", ""),
             etcd_password=os.getenv("ETCD_PASSWORD", ""),
@@ -78,7 +82,7 @@ class AppConfig:
             db_path=Path(os.getenv("PHOTOCRAFT_DB_PATH", "/data/photocraft/operations.db")),
             project_service_url=os.getenv(
                 "PHOTOCRAFT_PROJECT_URL",
-                "https://studio-project.verdantflare-station.svc.cluster.local:8095",
+                "https://app-project.verdantflare-app.svc.cluster.local:8443",
             ),
             artifact_service_url=os.getenv(
                 "PHOTOCRAFT_ARTIFACT_URL",

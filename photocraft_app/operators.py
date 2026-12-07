@@ -57,8 +57,10 @@ APPROVED_CPU_MODELS: tuple[dict[str, str], ...] = (
 )
 
 
-def inspect_models_volume(models_root: Path) -> dict[str, Any]:
-    """Inspect /models volume for the 7 approved pure-CPU commercial-safe weights and manifest."""
+def inspect_models_volume(models_root: Path, verify_load: bool = False) -> dict[str, Any]:
+    """Inspect /models volume for the 7 approved pure-CPU commercial-safe weights and optional ONNX CPU load."""
+    import time
+
     manifest_path = models_root / "models-manifest.json"
     manifest: dict[str, Any] = {}
     if manifest_path.is_file():
@@ -70,6 +72,16 @@ def inspect_models_volume(models_root: Path) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     present_count = 0
     total_bytes = 0
+    onnx_verified = 0
+    ort = None
+    if verify_load:
+        try:
+            import onnxruntime as ort_mod  # type: ignore
+
+            ort = ort_mod
+        except Exception:
+            ort = None
+
     for spec in APPROVED_CPU_MODELS:
         fpath = models_root / spec["filename"]
         exists = fpath.is_file()
@@ -77,24 +89,49 @@ def inspect_models_volume(models_root: Path) -> dict[str, Any]:
         if exists:
             present_count += 1
             total_bytes += size_bytes
-        entries.append(
-            {
-                "id": spec["id"],
-                "filename": spec["filename"],
-                "license": spec["license"],
-                "role": spec["role"],
-                "present": exists,
-                "bytes": size_bytes,
-            }
-        )
+        item: dict[str, Any] = {
+            "id": spec["id"],
+            "filename": spec["filename"],
+            "license": spec["license"],
+            "role": spec["role"],
+            "present": exists,
+            "bytes": size_bytes,
+        }
+        if verify_load and exists and spec["filename"].endswith(".onnx"):
+            if ort is None:
+                item["cpu_load"] = {"ok": False, "error": "onnxruntime_not_installed"}
+            else:
+                t0 = time.perf_counter()
+                try:
+                    sess = ort.InferenceSession(str(fpath), providers=["CPUExecutionProvider"])
+                    item["cpu_load"] = {
+                        "ok": True,
+                        "provider": sess.get_providers(),
+                        "load_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "inputs": [{"name": i.name, "shape": i.shape, "type": i.type} for i in sess.get_inputs()],
+                        "outputs": [{"name": o.name, "shape": o.shape, "type": o.type} for o in sess.get_outputs()],
+                    }
+                    onnx_verified += 1
+                except Exception as exc:
+                    item["cpu_load"] = {"ok": False, "error": str(exc)[:300]}
+        entries.append(item)
+
+    extra_bytes = 0
+    for ef in manifest.get("extra_files", []) if isinstance(manifest, dict) else []:
+        ep = models_root / str(ef.get("filename", ""))
+        if ep.is_file():
+            extra_bytes += ep.stat().st_size
+
     return {
         "models_root": str(models_root),
         "manifest_present": manifest_path.is_file(),
         "manifest_version": manifest.get("version") if isinstance(manifest, dict) else None,
         "present_count": present_count,
         "required_count": len(APPROVED_CPU_MODELS),
-        "total_bytes": total_bytes,
+        "total_bytes": total_bytes + extra_bytes,
+        "total_mib": round((total_bytes + extra_bytes) / (1024 * 1024), 2),
         "all_present": present_count == len(APPROVED_CPU_MODELS),
+        "onnx_cpu_verified_count": onnx_verified if verify_load else None,
         "models": entries,
     }
 

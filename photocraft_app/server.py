@@ -312,6 +312,8 @@ def create_app(
             project_url=cfg.project_service_url,
             artifact_url=cfg.artifact_service_url,
             internal_token=cfg.internal_token,
+            project_token=cfg.project_service_token,
+            artifact_token=cfg.artifact_service_token,
         )
     else:
         pclient = LocalMockProjectClient(cfg.sandbox_root / "_mock_project_store")
@@ -348,8 +350,8 @@ def create_app(
         return build_etcd_registration(cfg, installation_id=cfg.installation_id)
 
     @app.get("/internal/models/status")
-    def internal_models_status() -> dict[str, Any]:
-        return inspect_models_volume(cfg.models_root)
+    def internal_models_status(verify_load: bool = False) -> dict[str, Any]:
+        return inspect_models_volume(cfg.models_root, verify_load=verify_load)
 
     @app.post("/mcp")
     async def mcp_endpoint(
