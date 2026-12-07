@@ -77,10 +77,10 @@ class PhotoCraftAppTests(unittest.TestCase):
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
         )
 
-    def _wait_terminal(self, op_id: str, timeout: float = 30.0) -> dict:
+    def _wait_terminal(self, op_id: str, timeout: float = 30.0, headers: dict | None = None) -> dict:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            r = self._rpc("tools/call", {"name": "photocraft.operation.get", "arguments": {"operation_id": op_id}})
+            r = self._rpc("tools/call", {"name": "photocraft.operation.get", "arguments": {"operation_id": op_id}}, headers=headers)
             self.assertEqual(r.status_code, 200)
             data = r.json()["result"]
             if data["state"] in (OperationState.COMPLETED.value, OperationState.FAILED.value):
@@ -207,6 +207,21 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertEqual(r_cross.status_code, 200)
         self.assertTrue(r_cross.json()["result"]["isError"])
         self.assertEqual(r_cross.json()["result"]["error"]["http_status"], 403)
+
+        # Same-org non-member query denied
+        same_org_other = dict(self.headers, **{"X-User-Id": "user-nonmember"})
+        r_nonmem = self._rpc("tools/call", {"name": "photocraft.operation.get", "arguments": {"operation_id": op_id}}, headers=same_org_other)
+        self.assertEqual(r_nonmem.status_code, 200)
+        self.assertTrue(r_nonmem.json()["result"]["isError"])
+        self.assertEqual(r_nonmem.json()["result"]["error"]["http_status"], 403)
+
+        # Read-only user write attempt denied (zero partial artifacts)
+        ro_headers = dict(self.headers, **{"X-User-Id": "user-ro"})
+        r_ro = self._rpc("tools/call", {"name": "photocraft.color_grade", "arguments": dict(args, idempotency_key="k-ro-deny")}, headers=ro_headers)
+        self.assertEqual(r_ro.status_code, 200)
+        done_ro = self._wait_terminal(r_ro.json()["result"]["operation_id"], headers=ro_headers)
+        self.assertEqual(done_ro["state"], "failed")
+        self.assertEqual(done_ro["error"]["code"], "PERMISSION_DENIED")
 
         done = self._wait_terminal(op_id)
         self.assertEqual(done["state"], "completed")

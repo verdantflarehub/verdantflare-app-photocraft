@@ -199,8 +199,8 @@ class OperationStore:
             row = conn.execute("SELECT * FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
         if row is None:
             raise PhotoCraftError("OPERATION_NOT_FOUND", "Operation not found", 404)
-        if row["organization_id"] != identity.organization_id:
-            # Strict cross-org isolation: never leak existence or metadata across orgs
+        if row["organization_id"] != identity.organization_id or row["user_id"] != identity.user_id:
+            # Strict cross-org and per-user isolation: never leak operation metadata to unauthorized callers
             raise PhotoCraftError("PERMISSION_DENIED", "Access denied for target operation", 403)
         return self._row_to_record(row)
 
