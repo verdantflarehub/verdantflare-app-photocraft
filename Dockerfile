@@ -4,7 +4,7 @@ ARG PHOTOCRAFT_VERSION=0.24.1
 ARG PHOTOCRAFT_LINUX_SHA256=4fb3c548c8c1590252e174730659258c03ba31f1272a33ff146685d373720d4f
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl libgl1 libglib2.0-0 libgomp1 \
+    ca-certificates curl libgl1 libegl1 libgles2 libglib2.0-0 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install locked PhotoCraft v0.24.1 Linux x86_64 release and verify SHA-256

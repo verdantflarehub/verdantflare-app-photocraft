@@ -229,38 +229,39 @@ def _detect_hand_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tu
         return None
 
 
-def _run_birefnet_matting(rgb: np.ndarray, models_root: Path | None) -> np.ndarray | None:
-    """Run local CPU BiRefNet portrait matting FP16 ONNX model -> float32 alpha mask [0..1]."""
+def _run_selfie_multiclass_matting(rgb: np.ndarray, models_root: Path | None) -> np.ndarray | None:
+    """Run local CPU MediaPipe selfie_multiclass_256x256.tflite (<60 MiB RAM, <100ms) -> foreground person alpha [0..1]."""
     if models_root is None:
         return None
-    onnx_path = models_root / "birefnet_portrait_fp16.onnx"
-    if not onnx_path.is_file():
+    tflite_path = models_root / "selfie_multiclass_256x256.tflite"
+    if not tflite_path.is_file():
         return None
     try:
-        import onnxruntime as ort  # type: ignore
+        import mediapipe as mp  # type: ignore
+        from mediapipe.tasks import python as mp_python  # type: ignore
+        from mediapipe.tasks.python import vision as mp_vision  # type: ignore
 
-        key = f"birefnet:{onnx_path}"
-        sess = _MODEL_CACHE.get(key)
-        if sess is None:
-            sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-            _MODEL_CACHE[key] = sess
-        inp = sess.get_inputs()[0]
+        key = f"selfie_seg:{tflite_path}"
+        segmenter = _MODEL_CACHE.get(key)
+        if segmenter is None:
+            opts = mp_vision.ImageSegmenterOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(tflite_path)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                output_confidence_masks=True,
+            )
+            segmenter = mp_vision.ImageSegmenter.create_from_options(opts)
+            _MODEL_CACHE[key] = segmenter
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+        res = segmenter.segment(mp_img)
+        if not res.confidence_masks:
+            return None
+        # Class 0 is background; foreground person probability = 1.0 - background_confidence
+        bg_conf = res.confidence_masks[0].numpy_view().astype(np.float32)
+        fg_prob = np.clip(1.0 - bg_conf, 0.0, 1.0)
         h, w, _ = rgb.shape
-        size = 1024
-        if len(inp.shape) == 4 and isinstance(inp.shape[2], int) and inp.shape[2] > 0:
-            size = int(inp.shape[2])
-        resized = cv2.resize(rgb, (size, size), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        norm = (resized - mean) / std
-        tensor = np.transpose(norm, (2, 0, 1))[None, ...]
-        if "float16" in str(inp.type).lower():
-            tensor = tensor.astype(np.float16)
-        out = sess.run(None, {inp.name: tensor})[-1]
-        logits = np.squeeze(out).astype(np.float32)
-        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -20.0, 20.0)))
-        alpha = cv2.resize(probs, (w, h), interpolation=cv2.INTER_LINEAR)
-        return np.clip(alpha, 0.0, 1.0)
+        if fg_prob.shape[:2] != (h, w):
+            fg_prob = cv2.resize(fg_prob, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(fg_prob, 0.0, 1.0)
     except Exception:
         return None
 
@@ -686,15 +687,15 @@ def generate_atmosphere_overlays(
         density = _generate_procedural_haze_gray(bw, bh, seed=seed)
         smoke_source = "procedural_fallback"
 
-    # Subject matting: prefer BiRefNet ONNX CPU, fallback to skin + central silhouette prior
-    biref = _run_birefnet_matting(rgb, models_root)
+    # Subject matting: prefer MediaPipe selfie_multiclass_256x256.tflite (<60 MiB RAM), fallback to skin + center prior
+    seg = _run_selfie_multiclass_matting(rgb, models_root)
     yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
     rx = ((xx - bw * 0.5) / max(1.0, bw * 0.28)) ** 2
     ry = ((yy - bh * 0.55) / max(1.0, bh * 0.42)) ** 2
     center_prior = np.clip(1.0 - (rx + ry), 0.0, 1.0)
-    if biref is not None:
-        subject_mask = biref
-        matting_method = "birefnet_portrait_fp16_cpu"
+    if seg is not None:
+        subject_mask = seg
+        matting_method = "mediapipe_selfie_multiclass_cpu"
     else:
         skin_m = build_skin_mask_cpu(rgb).astype(np.float32) / 255.0
         subject_mask = np.clip(np.maximum(skin_m, center_prior * 0.85), 0.0, 1.0)
