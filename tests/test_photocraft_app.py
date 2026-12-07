@@ -300,8 +300,10 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertEqual(done["error"]["code"], "REVISION_CONFLICT")
         self.assertEqual(self.project_client.heads["proj-1"], "rev-newer")
 
-        # Reset head and submit 2 concurrent tasks -> verify serial non-overlapping intervals
+        # Submit 2 concurrent tasks on separate projects -> verify serial non-overlapping intervals AND both completed
         self.project_client.heads["proj-1"] = "rev-0"
+        self.project_client.grant("org-a", "user-1", "proj-2", read=True, write=True)
+        self.project_client.register_asset("proj-2", "rev-0", "file-2", self.sample_img)
         r1 = self._rpc(
             "tools/call",
             {
@@ -319,15 +321,17 @@ class PhotoCraftAppTests(unittest.TestCase):
             {
                 "name": "photocraft.color_grade",
                 "arguments": {
-                    "project_id": "proj-1",
+                    "project_id": "proj-2",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
+                    "source_file_id": "file-2",
                     "idempotency_key": "k-serial-2",
                 },
             },
         )
         d1 = self._wait_terminal(r1.json()["result"]["operation_id"])
         d2 = self._wait_terminal(r2.json()["result"]["operation_id"])
+        self.assertEqual(d1["state"], "completed")
+        self.assertEqual(d2["state"], "completed")
         self.assertIsNotNone(d1["started_at"])
         self.assertIsNotNone(d1["finished_at"])
         self.assertIsNotNone(d2["started_at"])

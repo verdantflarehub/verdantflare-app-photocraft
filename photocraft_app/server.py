@@ -23,6 +23,7 @@ from .operators import (
     composite_roi_patch_layer,
     compute_outside_diff,
     generate_atmosphere_overlays,
+    generate_film_grain_overlay,
     generate_makeup_highlight_overlay,
     generate_skin_retouch_overlays,
     inspect_models_volume,
@@ -138,14 +139,15 @@ class PhotoCraftService:
             if tool_name == "photocraft.portrait_retouch":
                 strength = str(args.get("strength", "medium"))
                 add_pores = bool(args.get("add_pores", True))
-                skin_info = generate_skin_retouch_overlays(
-                    src_local, sb.write_root, strength=strength, add_pores=add_pores, models_root=self.config.models_root
-                )
-                overlays.append(LayerOverlaySpec("SkinMask", skin_info["skin_mask_path"], "Normal", 1.0, visible=False))
-                overlays.append(LayerOverlaySpec("SkinLowFreqEven", skin_info["low_freq_layer"], "Normal", 1.0))
-                if add_pores:
-                    overlays.append(LayerOverlaySpec("SkinHighFreqPores", skin_info["pore_layer"], "SoftLight", 0.45))
-                metrics["skin"] = {k: v for k, v in skin_info.items() if not isinstance(v, Path)}
+                if strength != "none":
+                    skin_info = generate_skin_retouch_overlays(
+                        src_local, sb.write_root, strength=strength, add_pores=add_pores, models_root=self.config.models_root
+                    )
+                    overlays.append(LayerOverlaySpec("SkinMask", skin_info["skin_mask_path"], "Normal", 1.0, visible=False))
+                    overlays.append(LayerOverlaySpec("SkinLowFreqEven", skin_info["low_freq_layer"], "Normal", 1.0))
+                    if add_pores:
+                        overlays.append(LayerOverlaySpec("SkinHighFreqPores", skin_info["pore_layer"], "SoftLight", 0.45))
+                    metrics["skin"] = {k: v for k, v in skin_info.items() if not isinstance(v, Path)}
                 if args.get("control_points"):
                     warp_info = apply_local_mesh_warp(src_local, sb.write_root, args["control_points"])
                     overlays.append(LayerOverlaySpec("LocalMeshWarp", warp_info["warp_layer"], "Normal", 1.0))
@@ -159,7 +161,13 @@ class PhotoCraftService:
                     metrics["highlight"] = {k: v for k, v in hl_info.items() if not isinstance(v, Path)}
 
             elif tool_name == "photocraft.color_grade":
-                has_explicit_other = bool(args.get("lut_preset") or args.get("curves") or args.get("color_balance"))
+                has_explicit_other = bool(
+                    args.get("lut_preset")
+                    or args.get("lut_file")
+                    or args.get("curves")
+                    or args.get("color_balance")
+                    or args.get("grain_amount")
+                )
                 g_sat = float(args.get("greens_saturation", 0.0 if has_explicit_other else 30.0))
                 g_light = float(args.get("greens_lightness", 0.0 if has_explicit_other else 4.0))
                 if g_sat != 0.0 or g_light != 0.0:
@@ -175,14 +183,41 @@ class PhotoCraftService:
                 if isinstance(args.get("curves"), dict):
                     cv_params = {"name": "CrossShotCurves", **args["curves"]}
                     adjustments.append(AdjustmentSpec("layer.newAdjustmentLayer.curves", cv_params))
+                lut_file = args.get("lut_file")
                 lut_preset = args.get("lut_preset")
-                if lut_preset:
+                lut_opacity = float(max(0.0, min(1.0, float(args.get("lut_opacity", 1.0)))))
+                if lut_file:
+                    safe_lut = Path(str(lut_file)).name
+                    lut_path = self.config.assets_root / "luts" / safe_lut
+                    if not lut_path.is_file():
+                        raise PhotoCraftError("INVALID_ARGUMENT", f"Managed LUT file not found: {safe_lut}", 400)
                     adjustments.append(
                         AdjustmentSpec(
                             "layer.newAdjustmentLayer.colorLookup",
-                            {"name": "FilmLUT", "lut": str(lut_preset)},
+                            {"name": "FilmLUT", "file": str(lut_path), "opacity": lut_opacity},
                         )
                     )
+                    metrics["lut"] = {
+                        "file": safe_lut,
+                        "sha256": sha256_file(lut_path),
+                        "opacity": lut_opacity,
+                    }
+                elif lut_preset:
+                    adjustments.append(
+                        AdjustmentSpec(
+                            "layer.newAdjustmentLayer.colorLookup",
+                            {"name": "FilmLUT", "lut": str(lut_preset), "opacity": lut_opacity},
+                        )
+                    )
+                    metrics["lut"] = {"preset": str(lut_preset), "opacity": lut_opacity}
+                grain_amount = float(args.get("grain_amount", 0.0))
+                if grain_amount > 0.0:
+                    grain_seed = int(args.get("grain_seed", 42))
+                    grain_info = generate_film_grain_overlay(
+                        src_local, sb.write_root, grain_amount=grain_amount, seed=grain_seed
+                    )
+                    overlays.append(LayerOverlaySpec("FilmGrain", grain_info["grain_layer"], "SoftLight", 1.0))
+                    metrics["film_grain"] = {k: v for k, v in grain_info.items() if not isinstance(v, Path)}
 
             elif tool_name == "photocraft.composite_patch":
                 roi_list = args.get("roi_box")
@@ -216,6 +251,7 @@ class PhotoCraftService:
                 )
                 blend = str(args.get("blend", "Multiply"))
                 opacity = float(args.get("opacity", 0.85))
+                overlays.append(LayerOverlaySpec("SFXMakeupMask", sfx_info["sfx_mask_path"], "Normal", 1.0, visible=False))
                 overlays.append(LayerOverlaySpec("SFXMakeupOverlay", sfx_info["sfx_layer"], blend, opacity))
                 metrics["sfx"] = {k: v for k, v in sfx_info.items() if not isinstance(v, Path)}
 
@@ -244,7 +280,12 @@ class PhotoCraftService:
                     )
                 )
 
-            doc_info = self.engine.compose_psd_and_png(src_local, out_psd, out_png, overlays=overlays, adjustments=adjustments)
+            job_timeout = args.get("timeout_seconds")
+            if job_timeout is not None:
+                job_timeout = max(1, min(self.config.max_timeout_seconds, int(job_timeout)))
+            doc_info = self.engine.compose_psd_and_png(
+                src_local, out_psd, out_png, overlays=overlays, adjustments=adjustments, timeout_seconds=job_timeout
+            )
             restore_diff = self.engine.verify_reversibility(src_local, out_psd, sb.write_root)
             psd_parity = self.engine.verify_psd_tools_parity(out_psd, doc_info)
 

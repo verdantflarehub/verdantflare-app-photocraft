@@ -89,11 +89,17 @@ def inspect_models_volume(models_root: Path, verify_load: bool = False) -> dict[
         if exists:
             present_count += 1
             total_bytes += size_bytes
+        manifest_entry = next(
+            (m for m in (manifest.get("models", []) if isinstance(manifest, dict) else []) if m.get("filename") == spec["filename"]),
+            {},
+        )
         item: dict[str, Any] = {
             "id": spec["id"],
             "filename": spec["filename"],
             "license": spec["license"],
             "role": spec["role"],
+            "version": manifest_entry.get("version"),
+            "sha256": manifest_entry.get("sha256"),
             "present": exists,
             "bytes": size_bytes,
         }
@@ -161,7 +167,7 @@ _MODEL_CACHE: dict[str, Any] = {}
 
 
 def _detect_face_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tuple[float, float]] | None:
-    """Detect 478 MediaPipe Face Landmarker points in pixel coords using local CPU .task file."""
+    """Detect 478 MediaPipe Face Landmarker points in pixel coords, with upper-body crop fallback."""
     if models_root is None:
         return None
     task_path = models_root / "face_landmarker.task"
@@ -179,29 +185,37 @@ def _detect_face_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tu
                 base_options=mp_python.BaseOptions(model_asset_path=str(task_path)),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_faces=1,
-                min_face_detection_confidence=0.15,
-                min_face_presence_confidence=0.15,
+                min_face_detection_confidence=0.10,
+                min_face_presence_confidence=0.10,
             )
             detector = mp_vision.FaceLandmarker.create_from_options(opts)
             _MODEL_CACHE[key] = detector
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
-        res = detector.detect(mp_img)
-        if not res.face_landmarks:
-            return None
         h, w, _ = rgb.shape
-        return [(lm.x * w, lm.y * h) for lm in res.face_landmarks[0]]
+        crops = [
+            (0, 0, w, h),
+            (0, 0, w, max(64, int(h * 0.50))),
+            (int(w * 0.20), 0, int(w * 0.80), max(64, int(h * 0.35))),
+        ]
+        for x1, y1, x2, y2 in crops:
+            sub = np.ascontiguousarray(rgb[y1:y2, x1:x2])
+            res = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=sub))
+            if res.face_landmarks:
+                cw, ch = x2 - x1, y2 - y1
+                return [(x1 + lm.x * cw, y1 + lm.y * ch) for lm in res.face_landmarks[0]]
+        return None
     except Exception:
         return None
 
 
 def _detect_hand_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tuple[float, float]] | None:
-    """Detect 21 MediaPipe Hand Landmarker points in pixel coords using local CPU .task file."""
+    """Detect 21 MediaPipe Hand Landmarker points in pixel coords with multi-scale tiled + pose-guided fallback."""
     if models_root is None:
         return None
     task_path = models_root / "hand_landmarker.task"
     if not task_path.is_file():
         return None
     try:
+        import math
         import mediapipe as mp  # type: ignore
         from mediapipe.tasks import python as mp_python  # type: ignore
         from mediapipe.tasks.python import vision as mp_vision  # type: ignore
@@ -212,23 +226,73 @@ def _detect_hand_landmarks(rgb: np.ndarray, models_root: Path | None) -> list[tu
             opts = mp_vision.HandLandmarkerOptions(
                 base_options=mp_python.BaseOptions(model_asset_path=str(task_path)),
                 running_mode=mp_vision.RunningMode.IMAGE,
-                num_hands=2,
-                min_hand_detection_confidence=0.15,
-                min_hand_presence_confidence=0.15,
+                num_hands=4,
+                min_hand_detection_confidence=0.05,
+                min_hand_presence_confidence=0.05,
             )
             detector = mp_vision.HandLandmarker.create_from_options(opts)
             _MODEL_CACHE[key] = detector
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
-        res = detector.detect(mp_img)
-        if not res.hand_landmarks:
-            return None
+
         h, w, _ = rgb.shape
-        # Pick largest visible hand (by wrist->middle_mcp length) for determinism
-        best = max(
-            res.hand_landmarks,
-            key=lambda hlm: (hlm[9].x - hlm[0].x) ** 2 + (hlm[9].y - hlm[0].y) ** 2,
-        )
-        return [(lm.x * w, lm.y * h) for lm in best]
+        candidates: list[tuple[float, list[tuple[float, float]]]] = []
+
+        def _collect(res: Any, x1: int, y1: int, x2: int, y2: int) -> None:
+            if not res.hand_landmarks:
+                return
+            cw, ch = x2 - x1, y2 - y1
+            for hlm in res.hand_landmarks:
+                pts = [(x1 + lm.x * cw, y1 + lm.y * ch) for lm in hlm]
+                hw = math.hypot(pts[5][0] - pts[17][0], pts[5][1] - pts[17][1])
+                ay = math.hypot(pts[9][0] - pts[0][0], pts[9][1] - pts[0][1])
+                if hw >= 8.0 and ay >= 8.0:
+                    candidates.append((hw, pts))
+
+        # 1. Full frame
+        _collect(detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))), 0, 0, w, h)
+        if candidates:
+            candidates.sort(key=lambda c: c[0], reverse=True)
+            return candidates[0][1]
+
+        # 2. Pose-guided wrist crops (upscaled to 384x384)
+        pose_path = models_root / "pose_landmarker_lite.task"
+        if pose_path.is_file():
+            pkey = f"pose:{pose_path}"
+            pdet = _MODEL_CACHE.get(pkey)
+            if pdet is None:
+                popts = mp_vision.PoseLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=str(pose_path)),
+                    running_mode=mp_vision.RunningMode.IMAGE,
+                    num_poses=3,
+                    min_pose_detection_confidence=0.10,
+                    min_pose_presence_confidence=0.10,
+                )
+                pdet = mp_vision.PoseLandmarker.create_from_options(popts)
+                _MODEL_CACHE[pkey] = pdet
+            pres = pdet.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
+            for plm in pres.pose_landmarks or []:
+                for wid, iid, pid in ((15, 19, 17), (16, 20, 18)):
+                    cx = (plm[wid].x + plm[iid].x + plm[pid].x) * w / 3.0
+                    cy = (plm[wid].y + plm[iid].y + plm[pid].y) * h / 3.0
+                    for box in (180, 260):
+                        x1, y1 = max(0, int(cx - box / 2)), max(0, int(cy - box / 2))
+                        x2, y2 = min(w, int(cx + box / 2)), min(h, int(cy + box / 2))
+                        if x2 - x1 < 40 or y2 - y1 < 40:
+                            continue
+                        crop = cv2.resize(rgb[y1:y2, x1:x2], (384, 384), interpolation=cv2.INTER_CUBIC)
+                        _collect(detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(crop))), x1, y1, x2, y2)
+
+        # 3. Deterministic overlapping 320x320 tiled scan (stride 160, upscaled to 384x384)
+        if not candidates and w >= 320 and h >= 320:
+            for y1 in range(0, max(1, h - 160), 160):
+                for x1 in range(0, max(1, w - 160), 160):
+                    x2, y2 = min(w, x1 + 320), min(h, y1 + 320)
+                    crop = cv2.resize(rgb[y1:y2, x1:x2], (384, 384), interpolation=cv2.INTER_CUBIC)
+                    _collect(detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(crop))), x1, y1, x2, y2)
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda c: c[0], reverse=True)
+        return candidates[0][1]
     except Exception:
         return None
 
@@ -383,6 +447,7 @@ def generate_makeup_highlight_overlay(
     # Face + neck clipping mask
     clip_mask = skin_mask.copy()
     hl = np.zeros((h, w), dtype=np.float32)
+    region_masks: dict[str, np.ndarray] = {}
 
     if landmarks and len(landmarks) >= 468:
         # Include face oval in clip mask so eye catchlights & cupid's bow sit strictly inside face+neck
@@ -392,20 +457,34 @@ def generate_makeup_highlight_overlay(
         fw = max(20.0, float(oval_pts[:, 0].max() - oval_pts[:, 0].min()))
 
         # Nose bridge (6 -> 197 -> 195 -> 5 -> 4)
+        r_nose = np.zeros((h, w), dtype=np.float32)
         nose_pts = np.array([[int(round(landmarks[i][0])), int(round(landmarks[i][1]))] for i in (6, 197, 195, 5, 4)], dtype=np.int32)
-        cv2.polylines(hl, [nose_pts], False, 0.85, thickness=max(3, int(fw * 0.035)), lineType=cv2.LINE_AA)
-        # Cheekbones (left 116/117/118, right 345/346/347)
+        cv2.polylines(r_nose, [nose_pts], False, 0.85, thickness=max(3, int(fw * 0.035)), lineType=cv2.LINE_AA)
+        region_masks["nose_bridge"] = r_nose
+
+        # Cheekbones (left 117/118, right 346/347)
+        r_cheek = np.zeros((h, w), dtype=np.float32)
         for idx in (117, 118, 346, 347):
             cx, cy = int(round(landmarks[idx][0])), int(round(landmarks[idx][1]))
-            cv2.circle(hl, (cx, cy), max(4, int(fw * 0.055)), 0.65, -1, lineType=cv2.LINE_AA)
+            cv2.circle(r_cheek, (cx, cy), max(4, int(fw * 0.055)), 0.65, -1, lineType=cv2.LINE_AA)
+        region_masks["cheekbones"] = r_cheek
+
         # Cupid's bow (0)
+        r_cupid = np.zeros((h, w), dtype=np.float32)
         cx, cy = int(round(landmarks[0][0])), int(round(landmarks[0][1]))
-        cv2.circle(hl, (cx, cy), max(3, int(fw * 0.025)), 0.80, -1, lineType=cv2.LINE_AA)
-        # Eye catchlights (left iris center ~468 or midpoint 33/133, right ~473 or 362/263)
+        cv2.circle(r_cupid, (cx, cy), max(3, int(fw * 0.025)), 0.80, -1, lineType=cv2.LINE_AA)
+        region_masks["cupids_bow"] = r_cupid
+
+        # Eye catchlights (left midpoint 33/133, right 362/263)
+        r_eye = np.zeros((h, w), dtype=np.float32)
         for a, b in ((33, 133), (362, 263)):
             ex = int(round((landmarks[a][0] + landmarks[b][0]) * 0.5))
             ey = int(round((landmarks[a][1] + landmarks[b][1]) * 0.5))
-            cv2.circle(hl, (ex, ey), max(2, int(fw * 0.015)), 0.95, -1, lineType=cv2.LINE_AA)
+            cv2.circle(r_eye, (ex, ey), max(2, int(fw * 0.015)), 0.95, -1, lineType=cv2.LINE_AA)
+        region_masks["eye_catchlights"] = r_eye
+
+        for rm in region_masks.values():
+            hl = np.maximum(hl, rm)
         hl = cv2.GaussianBlur(hl, (0, 0), max(2.0, fw * 0.025))
     else:
         ys, xs = np.where(clip_mask > 127)
@@ -417,6 +496,9 @@ def generate_makeup_highlight_overlay(
     # Strictly zero outside face+neck clip_mask
     hl[clip_mask == 0] = 0.0
     alpha = np.clip(hl * float(intensity) * 255.0, 0, 255).astype(np.uint8)
+    region_nonzero = {
+        k: int(((rm > 0) & (alpha > 0) & (clip_mask > 0)).sum()) for k, rm in region_masks.items()
+    }
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
     rgba[..., 0] = 255
     rgba[..., 1] = 248
@@ -427,7 +509,37 @@ def generate_makeup_highlight_overlay(
     return {
         "highlight_layer": out_path,
         "nonzero_pixels": int((alpha > 0).sum()),
+        "outside_face_neck_pixels": int(((alpha > 0) & (clip_mask == 0)).sum()),
+        "region_nonzero_pixels": region_nonzero,
         "landmarks_detected": bool(landmarks),
+    }
+
+
+def generate_film_grain_overlay(
+    src_path: Path,
+    out_dir: Path,
+    grain_amount: float = 0.20,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Generate deterministic non-destructive neutral-gray film grain overlay for SoftLight blending."""
+    with Image.open(src_path) as im:
+        bw, bh = im.size
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(0.0, 14.0, size=(bh, bw)).astype(np.float32)
+    grain = cv2.GaussianBlur(noise, (3, 3), 0.65)
+    gray = np.clip(128.0 + grain, 0, 255).astype(np.uint8)
+    alpha_val = int(round(max(0.0, min(1.0, float(grain_amount))) * 255.0))
+    rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
+    rgba[..., 0] = gray
+    rgba[..., 1] = gray
+    rgba[..., 2] = gray
+    rgba[..., 3] = alpha_val
+    out_path = out_dir / "film_grain_layer.png"
+    Image.fromarray(rgba, mode="RGBA").save(out_path, format="PNG")
+    return {
+        "grain_layer": out_path,
+        "grain_amount": float(grain_amount),
+        "seed": int(seed),
     }
 
 
@@ -570,14 +682,20 @@ def apply_sfx_makeup_overlay(
     if asset_path.is_file():
         stamp = Image.open(asset_path).convert("RGBA")
         asset_source = str(asset_path.name)
+        asset_sha256 = sha256_file(asset_path)
     else:
         stamp = _generate_procedural_scar_rgba(seed=seed)
         asset_source = "procedural_fallback"
+        asset_sha256 = None
 
     anchor_method = "image_fallback"
     scale_px = float(min(bw, bh))
     rot_deg = float(angle_deg)
     cx_f, cy_f = bw * 0.52, bh * 0.50
+    basis_origin: np.ndarray | None = None
+    basis_ex: np.ndarray | None = None
+    basis_ey: np.ndarray | None = None
+    landmark_anchors: dict[str, Any] = {}
 
     if anchor_region in ("cheek", "face"):
         flm = _detect_face_landmarks(rgb, models_root)
@@ -591,13 +709,19 @@ def apply_sfx_makeup_overlay(
                 ex = vec / ipd
                 ey = np.array([-ex[1], ex[0]], dtype=np.float64)
                 origin = (le + re) * 0.5
-                # Default cheek center in IPD coords: u=+0.45 (right cheek), v=+0.75 (below eye line)
                 u, v = (float(normalized_center[0]), float(normalized_center[1])) if (normalized_center and len(normalized_center) == 2) else (0.45, 0.75)
                 pt = origin + u * ipd * ex + v * ipd * ey
                 cx_f, cy_f = float(pt[0]), float(pt[1])
                 scale_px = ipd
                 rot_deg = float(angle_deg) - float(np.degrees(np.arctan2(ex[1], ex[0])))
                 anchor_method = "mediapipe_face_ipd"
+                basis_origin, basis_ex, basis_ey = origin, ex, ey
+                landmark_anchors = {
+                    "left_eye": [round(float(le[0]), 2), round(float(le[1]), 2)],
+                    "right_eye": [round(float(re[0]), 2), round(float(re[1]), 2)],
+                    "origin": [round(float(origin[0]), 2), round(float(origin[1]), 2)],
+                    "ipd_px": round(ipd, 3),
+                }
 
     elif anchor_region in ("hand", "hand_back"):
         hlm = _detect_hand_landmarks(rgb, models_root)
@@ -609,7 +733,7 @@ def apply_sfx_makeup_overlay(
             hand_w = float(np.linalg.norm(p5 - p17))
             axis_y = p9 - p0
             axis_y_len = float(np.linalg.norm(axis_y))
-            if hand_w > 8.0 and axis_y_len > 8.0:
+            if hand_w >= 8.0 and axis_y_len >= 8.0:
                 ey = axis_y / axis_y_len
                 ex = np.array([ey[1], -ey[0]], dtype=np.float64)
                 origin = (p0 + p5 + p9 + p17) * 0.25
@@ -619,6 +743,16 @@ def apply_sfx_makeup_overlay(
                 scale_px = hand_w
                 rot_deg = float(angle_deg) - float(np.degrees(np.arctan2(ex[1], ex[0])))
                 anchor_method = "mediapipe_hand_width"
+                basis_origin, basis_ex, basis_ey = origin, ex, ey
+                landmark_anchors = {
+                    "id_0_wrist": [round(float(p0[0]), 2), round(float(p0[1]), 2)],
+                    "id_5_index_mcp": [round(float(p5[0]), 2), round(float(p5[1]), 2)],
+                    "id_9_middle_mcp": [round(float(p9[0]), 2), round(float(p9[1]), 2)],
+                    "id_17_pinky_mcp": [round(float(p17[0]), 2), round(float(p17[1]), 2)],
+                    "origin": [round(float(origin[0]), 2), round(float(origin[1]), 2)],
+                    "hand_width_px": round(hand_w, 3),
+                    "palm_axis_len_px": round(axis_y_len, 3),
+                }
 
     if anchor_method == "image_fallback":
         default_centers = {"cheek": (0.56, 0.48), "hand": (0.50, 0.65), "hand_back": (0.50, 0.65), "forehead": (0.50, 0.28)}
@@ -643,14 +777,60 @@ def apply_sfx_makeup_overlay(
 
     out_path = out_dir / "sfx_makeup_layer.png"
     canvas.save(out_path, format="PNG")
+
+    # Save independent scar mask layer (visible=False in PSD) and measure actual visible scar geometry
+    canvas_arr = np.asarray(canvas, dtype=np.uint8)
+    alpha_ch = canvas_arr[..., 3]
+    mask_rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
+    mask_rgba[..., 0] = alpha_ch
+    mask_rgba[..., 1] = alpha_ch
+    mask_rgba[..., 2] = alpha_ch
+    mask_rgba[..., 3] = 255
+    mask_path = out_dir / "sfx_makeup_mask.png"
+    Image.fromarray(mask_rgba, mode="RGBA").save(mask_path, format="PNG")
+
+    ys, xs = np.where(alpha_ch > 10)
+    mask_nonzero_px = int(len(xs))
+    mask_centroid_px: list[float] | None = None
+    mask_centroid_local: list[float] | None = None
+    mask_major_axis_px = 0.0
+    mask_major_axis_norm = 0.0
+    if mask_nonzero_px >= 4:
+        wts = alpha_ch[ys, xs].astype(np.float64)
+        mcx = float(np.sum(xs * wts) / np.sum(wts))
+        mcy = float(np.sum(ys * wts) / np.sum(wts))
+        mask_centroid_px = [round(mcx, 3), round(mcy, 3)]
+        coords = np.stack([xs.astype(np.float64) - mcx, ys.astype(np.float64) - mcy], axis=1)
+        cov = np.cov(coords, rowvar=False)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        major_vec = eigvecs[:, int(np.argmax(eigvals))]
+        proj = coords @ major_vec
+        mask_major_axis_px = float(proj.max() - proj.min())
+        mask_major_axis_norm = float(mask_major_axis_px / max(1e-6, scale_px))
+        if basis_origin is not None and basis_ex is not None and basis_ey is not None:
+            delta = np.array([mcx, mcy], dtype=np.float64) - basis_origin
+            mask_centroid_local = [
+                round(float(np.dot(delta, basis_ex) / scale_px), 5),
+                round(float(np.dot(delta, basis_ey) / scale_px), 5),
+            ]
+
     return {
         "sfx_layer": out_path,
+        "sfx_mask_path": mask_path,
         "anchor_region": anchor_region,
         "anchor_method": anchor_method,
-        "scale_px": round(scale_px, 2),
+        "scale_px": round(scale_px, 3),
         "asset_source": asset_source,
+        "asset_sha256": asset_sha256,
+        "seed": int(seed),
         "center_px": [int(round(cx_f)), int(round(cy_f))],
         "stamp_size": [stamp.width, stamp.height],
+        "landmark_anchors": landmark_anchors,
+        "mask_nonzero_pixels": mask_nonzero_px,
+        "mask_centroid_px": mask_centroid_px,
+        "mask_centroid_local": mask_centroid_local,
+        "mask_major_axis_px": round(mask_major_axis_px, 3),
+        "mask_major_axis_normalized": round(mask_major_axis_norm, 5),
     }
 
 
@@ -750,7 +930,14 @@ def generate_atmosphere_overlays(
     fg_path = out_dir / "atmosphere_foreground_mist.png"
     Image.fromarray(fg_rgba, mode="RGBA").save(fg_path, format="PNG")
 
-    face_smoke_mean = float(fg_alpha_f[fy1:fy2, fx1:fx2].mean()) if (fy2 > fy1 and fx2 > fx1) else 0.0
+    # Combined effective smoke opacity over face_box: foreground mist + midground haze attenuated by SubjectCutout
+    combined_eff = fg_alpha_f + (1.0 - fg_alpha_f) * (1.0 - subject_mask) * mid_alpha_f
+    if fy2 > fy1 and fx2 > fx1:
+        face_fg_mean = float(fg_alpha_f[fy1:fy2, fx1:fx2].mean())
+        face_mid_eff_mean = float(((1.0 - subject_mask) * mid_alpha_f)[fy1:fy2, fx1:fx2].mean())
+        face_smoke_mean = float(combined_eff[fy1:fy2, fx1:fx2].mean())
+    else:
+        face_fg_mean = face_mid_eff_mean = face_smoke_mean = 0.0
 
     return {
         "midground_layer": mid_path,
@@ -760,6 +947,11 @@ def generate_atmosphere_overlays(
         "matting_method": matting_method,
         "face_box": [fx1, fy1, fx2, fy2],
         "face_box_smoke_opacity_mean": round(face_smoke_mean, 5),
+        "face_box_fg_opacity_mean": round(face_fg_mean, 5),
+        "face_box_mid_effective_opacity_mean": round(face_mid_eff_mean, 5),
+        "midground_nonzero_pixels": int((mid_rgba[..., 3] > 0).sum()),
+        "subject_nonzero_pixels": int((subj_rgba[..., 3] > 0).sum()),
+        "foreground_nonzero_pixels": int((fg_rgba[..., 3] > 0).sum()),
         "midground_opacity": float(midground_opacity),
         "foreground_opacity": float(foreground_opacity),
         "tint_rgb": [r, g, b],

@@ -21,7 +21,7 @@ concurrency:
 
 env:
   SERVICE: photocraft
-  VERSION: 0.1.12
+  VERSION: 0.1.13
 
 jobs:
   build:

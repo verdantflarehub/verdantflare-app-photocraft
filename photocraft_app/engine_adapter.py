@@ -72,6 +72,7 @@ class EngineAdapter:
         out_png: Path,
         overlays: list[LayerOverlaySpec] | None = None,
         adjustments: list[AdjustmentSpec] | None = None,
+        timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
         # Materialize a lossless PNG copy when source bytes are JPEG-encoded (even with .png suffix)
         # so PhotoCraft CLI and Pillow decode bit-identical RGB base pixels (reversibility_max_diff == 0).
@@ -107,12 +108,12 @@ class EngineAdapter:
         for adj in adjustments or []:
             args.extend(["--cmd", adj.command, "--params", json.dumps(adj.params)])
         args.extend(["--out", str(out_psd)])
-        self._exec(args)
-        self.convert_to_png(out_psd, out_png)
+        self._exec(args, timeout_seconds=timeout_seconds)
+        self.convert_to_png(out_psd, out_png, timeout_seconds=timeout_seconds)
         return self.inspect_document(out_psd)
 
-    def convert_to_png(self, src_doc: Path, out_png: Path) -> None:
-        self._exec([self.cli_path, "convert", "--no-gpu", str(src_doc), str(out_png)])
+    def convert_to_png(self, src_doc: Path, out_png: Path, timeout_seconds: int | None = None) -> None:
+        self._exec([self.cli_path, "convert", "--no-gpu", str(src_doc), str(out_png)], timeout_seconds=timeout_seconds)
 
     def verify_reversibility(self, base_image: Path, psd_path: Path, scratch_dir: Path) -> int:
         """Hide all non-base layers, export, and verify bit-exact restoration against original."""
@@ -159,17 +160,18 @@ class EngineAdapter:
             "engine_layers": expected,
         }
 
-    def _exec(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    def _exec(self, cmd: list[str], timeout_seconds: int | None = None) -> subprocess.CompletedProcess[str]:
+        eff_timeout = timeout_seconds if timeout_seconds is not None else self.timeout_seconds
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=self.timeout_seconds,
+                timeout=eff_timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise PhotoCraftError("ENGINE_TIMEOUT", f"PhotoCraft timed out after {self.timeout_seconds}s", 504) from exc
+            raise PhotoCraftError("ENGINE_TIMEOUT", f"PhotoCraft timed out after {eff_timeout}s", 504) from exc
         except FileNotFoundError as exc:
             raise PhotoCraftError("ENGINE_UNAVAILABLE", f"PhotoCraft binary not found: {self.cli_path}", 503) from exc
         if proc.returncode != 0:
