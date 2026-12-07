@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verdantflare-app-photocraft"
-version = "0.1.1"
+version = "0.1.2"
 description = "VerdantFlare PhotoCraft headless non-destructive post-processing MCP service (pure CPU, commercial-safe)"
 requires-python = ">=3.11"
 dependencies = [
