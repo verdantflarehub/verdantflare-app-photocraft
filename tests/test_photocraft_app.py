@@ -136,6 +136,26 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertEqual(r_url.json()["result"]["error"]["code"], "FORBIDDEN_SOURCE_REFERENCE")
         self.assertEqual(r_url.json()["result"]["error"]["http_status"], 400)
 
+        # Invalid roi_box rejected pre-queue (no operation created)
+        r_roi = self._rpc(
+            "tools/call",
+            {
+                "name": "photocraft.composite_patch",
+                "arguments": {
+                    "project_id": "proj-1",
+                    "source_revision_id": "rev-0",
+                    "source_file_id": "file-1",
+                    "patch_file_id": "patch-1",
+                    "roi_box": [200, 200, 100, 100],
+                    "idempotency_key": "k-bad-roi",
+                },
+            },
+        )
+        self.assertEqual(r_roi.status_code, 200)
+        self.assertTrue(r_roi.json()["result"]["isError"])
+        self.assertEqual(r_roi.json()["result"]["error"]["code"], "INVALID_ARGUMENT")
+        self.assertEqual(r_roi.json()["result"]["error"]["http_status"], 400)
+
     def test_03_sandbox_traversal_and_symlink_escape_denied(self) -> None:
         outside = self.root / "secret.txt"
         outside.write_text("secret", encoding="utf-8")

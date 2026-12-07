@@ -98,7 +98,7 @@ def inspect_models_volume(models_root: Path, verify_load: bool = False) -> dict[
             "filename": spec["filename"],
             "license": spec["license"],
             "role": spec["role"],
-            "version": manifest_entry.get("version"),
+            "version": manifest_entry.get("version") or manifest.get("version") or "pinned-cpu-v1",
             "sha256": manifest_entry.get("sha256"),
             "present": exists,
             "bytes": size_bytes,
@@ -120,6 +120,40 @@ def inspect_models_volume(models_root: Path, verify_load: bool = False) -> dict[
                     onnx_verified += 1
                 except Exception as exc:
                     item["cpu_load"] = {"ok": False, "error": str(exc)[:300]}
+        elif verify_load and exists and spec["filename"].endswith((".task", ".tflite")):
+            t0 = time.perf_counter()
+            try:
+                from mediapipe.tasks import python as mp_python  # type: ignore
+                from mediapipe.tasks.python import vision as mp_vision  # type: ignore
+
+                base_opts = mp_python.BaseOptions(model_asset_path=str(fpath))
+                if spec["filename"].endswith(".tflite"):
+                    inst = mp_vision.ImageSegmenter.create_from_options(
+                        mp_vision.ImageSegmenterOptions(base_options=base_opts, running_mode=mp_vision.RunningMode.IMAGE)
+                    )
+                    inst.close()
+                elif "face" in spec["filename"]:
+                    inst = mp_vision.FaceLandmarker.create_from_options(
+                        mp_vision.FaceLandmarkerOptions(base_options=base_opts, running_mode=mp_vision.RunningMode.IMAGE)
+                    )
+                    inst.close()
+                elif "pose" in spec["filename"]:
+                    inst = mp_vision.PoseLandmarker.create_from_options(
+                        mp_vision.PoseLandmarkerOptions(base_options=base_opts, running_mode=mp_vision.RunningMode.IMAGE)
+                    )
+                    inst.close()
+                elif "hand" in spec["filename"]:
+                    inst = mp_vision.HandLandmarker.create_from_options(
+                        mp_vision.HandLandmarkerOptions(base_options=base_opts, running_mode=mp_vision.RunningMode.IMAGE)
+                    )
+                    inst.close()
+                item["cpu_load"] = {
+                    "ok": True,
+                    "provider": ["MediaPipeXNNPACKCPU"],
+                    "load_ms": round((time.perf_counter() - t0) * 1000, 1),
+                }
+            except Exception as exc:
+                item["cpu_load"] = {"ok": False, "error": str(exc)[:300]}
         entries.append(item)
 
     extra_bytes = 0

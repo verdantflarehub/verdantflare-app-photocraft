@@ -82,14 +82,32 @@ class PhotoCraftService:
                 info["source_sha256"] = pulled.sha256
                 return info
 
-        # Async tools: validate source ref, idempotency, and admission limits before queuing
+        # Async tools: validate source ref, tool-specific parameters, idempotency, and admission limits before queuing
         ref = self._parse_source_ref(arguments)
         idempotency_key = str(arguments.get("idempotency_key", "")).strip()
+        if not idempotency_key:
+            raise PhotoCraftError("INVALID_ARGUMENT", "idempotency_key is required for async tools", 400)
+        if name == "photocraft.composite_patch":
+            roi_list = arguments.get("roi_box")
+            if not isinstance(roi_list, list) or len(roi_list) != 4:
+                raise PhotoCraftError("INVALID_ARGUMENT", "roi_box must be [x1, y1, x2, y2]", 400)
+            try:
+                x1, y1, x2, y2 = (int(v) for v in roi_list)
+            except (TypeError, ValueError) as exc:
+                raise PhotoCraftError("INVALID_ARGUMENT", "roi_box coordinates must be integers", 400) from exc
+            if x1 < 0 or y1 < 0 or x2 <= x1 or y2 <= y1:
+                raise PhotoCraftError("INVALID_ARGUMENT", f"Invalid roi_box coordinates: {roi_list}", 400)
         # Verify read/write access & image size bounds before accepting into queue
         with task_sandbox(self.config.sandbox_root, f"admit_{int(time.time()*1000)}") as sb:
             probe_path = sb.resolve_read("probe.png")
             pulled = self.project_client.pull_source(identity, ref, probe_path)
             self._validate_size_limits(pulled.local_path, pulled.size_bytes, check_image=True)
+            if name == "photocraft.composite_patch":
+                with Image.open(pulled.local_path) as im:
+                    bw, bh = im.size
+                x1, y1, x2, y2 = (int(v) for v in arguments["roi_box"])
+                if x2 > bw or y2 > bh:
+                    raise PhotoCraftError("INVALID_ARGUMENT", f"roi_box {arguments['roi_box']} exceeds image {bw}x{bh}", 400)
 
         rec, created = self.store.create_or_get(identity, ref.project_id, name, idempotency_key, arguments)
         if created:
@@ -103,10 +121,13 @@ class PhotoCraftService:
                 break
             try:
                 self.store.mark_executing(op_id)
+                print(f"[photocraft-worker] start op_id={op_id} tool={job['tool']}", flush=True)
                 result, provenance = self._execute_job(op_id, identity, job["tool"], job["arguments"])
                 self.store.mark_completed(op_id, result, provenance)
+                print(f"[photocraft-worker] completed op_id={op_id} tool={job['tool']} rev={result.get('new_revision_id')}", flush=True)
             except PhotoCraftError as exc:
                 self.store.mark_failed(op_id, exc.to_dict(), OperationState.FAILED)
+                print(f"[photocraft-worker] failed op_id={op_id} code={exc.code}", flush=True)
             except Exception as exc:  # pragma: no cover - defensive catch
                 self.store.mark_failed(
                     op_id,
