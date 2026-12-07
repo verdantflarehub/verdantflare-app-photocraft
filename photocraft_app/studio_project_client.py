@@ -229,7 +229,10 @@ class StudioProjectClient:
                     }
                 )
 
-            # Step 4: Commit new revision via app-project /mcp project.commit
+            # Step 4: Commit new revision via app-project :8444/mcp project.commit
+            project_mcp_url = os.getenv("PHOTOCRAFT_PROJECT_MCP_URL", "").strip()
+            if not project_mcp_url:
+                project_mcp_url = f"{self.project_url.replace(':8443', ':8444')}/mcp"
             commit_uuid = commit_id if _is_uuid7(commit_id) else _uuid7_str()
             rpc_body = {
                 "jsonrpc": "2.0",
@@ -246,7 +249,7 @@ class StudioProjectClient:
                 },
             }
             commit_resp = client.post(
-                f"{self.project_url}/mcp",
+                project_mcp_url,
                 headers={**proj_headers, "Content-Type": "application/json", "Accept": "application/json"},
                 json=rpc_body,
             )
