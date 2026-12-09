@@ -78,19 +78,21 @@ func (s OperatorSpec) EffectiveTools() []ToolSpec {
 }
 
 type TaskRecord struct {
-	TaskID         string         `json:"taskId"`
-	AppID          string         `json:"appId"`
-	Source         string         `json:"source"`
-	UserID         string         `json:"userId"`
-	OrganizationID string         `json:"organizationId"`
-	ProjectID      string         `json:"projectId"`
-	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
-	ParamsDigest   string         `json:"paramsDigest,omitempty"`
-	Status         string         `json:"status"`
-	Params         map[string]any `json:"params,omitempty"`
-	Result         map[string]any `json:"result,omitempty"`
-	CreatedAt      string         `json:"createdAt"`
-	UpdatedAt      string         `json:"updatedAt"`
+	TaskID           string         `json:"taskId"`
+	AppID            string         `json:"appId"`
+	Source           string         `json:"source"`
+	UserID           string         `json:"userId"`
+	OrganizationID   string         `json:"organizationId"`
+	ProjectID        string         `json:"projectId"`
+	IdempotencyKey   string         `json:"idempotencyKey,omitempty"`
+	ParamsDigest     string         `json:"paramsDigest,omitempty"`
+	Status           string         `json:"status"`
+	Params           map[string]any `json:"params,omitempty"`
+	Result           map[string]any `json:"result,omitempty"`
+	InputPreviewURL  string         `json:"inputPreviewUrl,omitempty"`
+	OutputPreviewURL string         `json:"outputPreviewUrl,omitempty"`
+	CreatedAt        string         `json:"createdAt"`
+	UpdatedAt        string         `json:"updatedAt"`
 }
 
 type RuntimeForwarder interface {
@@ -98,19 +100,26 @@ type RuntimeForwarder interface {
 }
 
 type Server struct {
-	Spec             OperatorSpec
-	AppVersion       string
-	StudioToken      string
-	Store            TaskStore
-	Runtime          RuntimeForwarder
-	IsStopped        func(ctx context.Context) bool
-	UpstreamMCPURL   string
-	UpstreamMCPToken string
-	HTTPClient       *http.Client
+	Spec              OperatorSpec
+	AppVersion        string
+	StudioToken       string
+	Store             TaskStore
+	Runtime           RuntimeForwarder
+	ProjectACL        ProjectVerifier
+	IsStopped         func(ctx context.Context) bool
+	UpstreamMCPURL    string
+	UpstreamMCPToken  string
+	JobTemplateImage  string
+	JobTemplateDigest string
+	WorkerInterval    time.Duration
+	HTTPClient        *http.Client
 
-	mu    sync.Mutex
-	seq   int
-	tasks []TaskRecord
+	mu         sync.Mutex
+	schedMu    sync.Mutex
+	workerOnce sync.Once
+	wakeCh     chan struct{}
+	seq        int
+	tasks      []TaskRecord
 }
 
 func basePhotoCraftProps() map[string]any {
@@ -133,7 +142,7 @@ func mergeProps(extra map[string]any) map[string]any {
 func PhotoCraftSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.1.16",
+		AppVersion:  "0.1.17",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -257,8 +266,10 @@ func PhotoCraftSpec() OperatorSpec {
 
 func NewServer(spec OperatorSpec) *Server {
 	return &Server{
-		Spec:       spec,
-		HTTPClient: &http.Client{Timeout: 60 * time.Second},
+		Spec:           spec,
+		WorkerInterval: 900 * time.Millisecond,
+		HTTPClient:     &http.Client{Timeout: 60 * time.Second},
+		wakeCh:         make(chan struct{}, 1),
 	}
 }
 
@@ -272,7 +283,7 @@ func (s *Server) EffectiveAppVersion() string {
 	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
 		return v
 	}
-	return "0.1.16"
+	return "0.1.17"
 }
 
 func (s *Server) InitStoreFromEnv(ctx context.Context) error {
@@ -358,7 +369,8 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "PERMISSION_DENIED", "app:manage required")
 			return
 		}
-		if sub != "reclaim" && !(r.Method == http.MethodDelete && strings.HasPrefix(sub, "jobs/")) && s.IsStopped != nil && s.IsStopped(r.Context()) {
+		if sub != "reclaim" && !(r.Method == http.MethodDelete && strings.HasPrefix(sub, "jobs/")) && s.isStoppedNow(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
 			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
@@ -370,6 +382,23 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 	var body []byte
 	if r.Body != nil {
 		body, _ = io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	}
+	if r.Method == http.MethodPost && sub == "jobs" && len(body) > 0 {
+		var jobDoc map[string]any
+		if json.Unmarshal(body, &jobDoc) == nil {
+			if _, ok := jobDoc["taskId"]; !ok || strings.TrimSpace(asString(jobDoc["taskId"])) == "" {
+				jobDoc["taskId"] = "warmup-" + time.Now().UTC().Format("20060102150405")
+			}
+			if _, ok := jobDoc["templateDigest"]; !ok || strings.TrimSpace(asString(jobDoc["templateDigest"])) == "" {
+				if asString(jobDoc["template"]) == "" || asString(jobDoc["template"]) == "retouch" {
+					jobDoc["template"] = "retouch"
+					jobDoc["templateDigest"] = s.effectiveJobTemplateDigest()
+				}
+			}
+			if enriched, mErr := json.Marshal(jobDoc); mErr == nil {
+				body = enriched
+			}
+		}
 	}
 	status, resp, err := s.Runtime.Forward(r.Context(), r.Method, querySub, body)
 	if err != nil {
@@ -409,40 +438,83 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodGet {
+		if s.hasExecutionBackend() {
+			s.StepQueue(r.Context())
+		}
 		items, err := s.listTasks(r.Context(), orgID, projectID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
+		for i := range items {
+			populateTaskPreviews(&items[i])
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
-		if s.IsStopped != nil && s.IsStopped(r.Context()) {
+		if s.isStoppedNow(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
 			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
 		var req struct {
-			ProjectID      string         `json:"projectId"`
-			IdempotencyKey string         `json:"idempotencyKey"`
-			Params         map[string]any `json:"params"`
+			ProjectID        string         `json:"projectId"`
+			IdempotencyKey   string         `json:"idempotencyKey"`
+			SourceArtifactID string         `json:"sourceArtifactId"`
+			Params           map[string]any `json:"params"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid task payload")
 			return
 		}
-		if projectID == "" {
-			projectID = strings.TrimSpace(req.ProjectID)
+		if req.Params == nil {
+			req.Params = map[string]any{}
 		}
-		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(req.IdempotencyKey), req.Params)
-		if err != nil {
-			if errors.Is(err, ErrIdempotencyConflict) {
-				writeErr(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
+		if reqProj := strings.TrimSpace(req.ProjectID); reqProj != "" {
+			if projectID != "" && projectID != reqProj {
+				writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "project_scope_mismatch")
 				return
 			}
-			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			projectID = reqProj
+		}
+		if projectID == "" {
+			projectID = strings.TrimSpace(asString(req.Params["project_id"]))
+		}
+		srcRev := strings.TrimSpace(asString(req.Params["source_revision_id"]))
+		srcFile := strings.TrimSpace(asString(req.Params["source_file_id"]))
+		srcArt := firstNonEmpty(
+			strings.TrimSpace(req.SourceArtifactID),
+			strings.TrimSpace(asString(req.Params["source_artifact_id"])),
+			strings.TrimSpace(asString(req.Params["input_artifact"])),
+		)
+		resolvedRev, resolvedArt, aclErr := s.verifyAdmission(r.Context(), userID, orgID, projectID, srcRev, srcFile, srcArt, s.ProjectACL != nil)
+		if aclErr != nil {
+			st, code := ErrorCodeOf(aclErr)
+			writeErr(w, st, code, aclErr.Error())
 			return
 		}
+		params := cloneWithoutKeys(req.Params)
+		if resolvedRev != "" && asString(params["source_revision_id"]) == "" {
+			params["source_revision_id"] = resolvedRev
+		}
+		if resolvedArt != "" && asString(params["source_artifact_id"]) == "" && asString(params["source_file_id"]) == "" {
+			params["source_artifact_id"] = resolvedArt
+		}
+		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(req.IdempotencyKey), params)
+		if err != nil {
+			st, code := ErrorCodeOf(err)
+			writeErr(w, st, code, err.Error())
+			return
+		}
+		if !replayed && s.hasExecutionBackend() {
+			s.StepQueue(r.Context())
+			s.NotifyWorker()
+			if updated, ok, gErr := s.getTask(r.Context(), orgID, rec.TaskID); gErr == nil && ok {
+				rec = updated
+			}
+		}
+		populateTaskPreviews(&rec)
 		code := http.StatusCreated
 		if replayed {
 			code = http.StatusOK
@@ -451,6 +523,9 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") && r.Method == http.MethodGet {
+		if s.hasExecutionBackend() {
+			s.StepQueue(r.Context())
+		}
 		taskID := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
 		rec, ok, err := s.getTask(r.Context(), orgID, taskID)
 		if err != nil {
@@ -461,6 +536,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
+		populateTaskPreviews(&rec)
 		writeJSON(w, http.StatusOK, rec)
 		return
 	}
@@ -509,11 +585,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		userID := strings.TrimSpace(r.Header.Get("X-User-Id"))
 		orgID := strings.TrimSpace(r.Header.Get("X-Organization-Id"))
 		if userID == "" || orgID == "" {
-			writeJSON(w, http.StatusForbidden, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32001, "message": "PERMISSION_DENIED"}})
-			return
-		}
-		if s.IsStopped != nil && s.IsStopped(r.Context()) {
-			writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32002, "message": "APP_STOPPED"}})
+			writeMCPToolError(w, http.StatusForbidden, rpc.ID, "PERMISSION_DENIED", "PERMISSION_DENIED")
 			return
 		}
 		var call struct {
@@ -521,7 +593,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Arguments map[string]any `json:"arguments"`
 		}
 		if err := json.Unmarshal(rpc.Params, &call); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
+			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "TOOL_NOT_FOUND", "unknown tool")
 			return
 		}
 		var matched *ToolSpec
@@ -532,123 +604,170 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if matched == nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
+			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "TOOL_NOT_FOUND", "unknown tool")
 			return
+		}
+		if s.isStoppedNow(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
+			if call.Name != "photocraft.operation.get" {
+				writeMCPToolError(w, http.StatusConflict, rpc.ID, "APP_STOPPED", "application is stopped")
+				return
+			}
 		}
 		for _, reqField := range matched.RequiredFields {
 			v, ok := call.Arguments[reqField]
 			if !ok || v == nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32602, "message": reqField + " is required"}})
+				writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", reqField+" is required")
 				return
 			}
 			if str, isStr := v.(string); isStr && strings.TrimSpace(str) == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32602, "message": reqField + " is required"}})
+				writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", reqField+" is required")
 				return
 			}
-		}
-
-		// If upstream Python PhotoCraft engine URL is configured, record async ledger entry and delegate execution.
-		if upstream := strings.TrimSpace(s.UpstreamMCPURL); upstream != "" {
-			if call.Name != "photocraft.operation.get" && call.Name != "photocraft.document.inspect" {
-				projectID, _ := call.Arguments["project_id"].(string)
-				idemKey, _ := call.Arguments["idempotency_key"].(string)
-				params := cloneWithoutKeys(call.Arguments, "idempotency_key")
-				params["tool"] = call.Name
-				_, _, _ = s.submitTask(r.Context(), "mcp", userID, orgID, strings.TrimSpace(projectID), strings.TrimSpace(idemKey), params)
-			}
-			s.forwardUpstreamMCP(w, r, upstream, rawBody)
-			return
 		}
 
 		if call.Name == "photocraft.operation.get" {
-			opID, _ := call.Arguments["operation_id"].(string)
-			rec, ok, err := s.getTask(r.Context(), orgID, strings.TrimSpace(opID))
+			if s.hasExecutionBackend() {
+				s.StepQueue(r.Context())
+			}
+			opID := strings.TrimSpace(asString(call.Arguments["operation_id"]))
+			rec, ok, err := s.getTask(r.Context(), orgID, opID)
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
+				writeMCPToolError(w, http.StatusInternalServerError, rpc.ID, "INTERNAL_ERROR", err.Error())
 				return
 			}
-			if !ok {
-				writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32004, "message": "OPERATION_NOT_FOUND"}})
+			if ok {
+				populateTaskPreviews(&rec)
+				payload := buildOperationGetPayload(rec)
+				writeMCPToolResult(w, http.StatusOK, rpc.ID, payload, false)
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"jsonrpc": "2.0",
-				"id":      rpc.ID,
-				"result": map[string]any{
-					"operation_id": rec.TaskID,
-					"task_id":      rec.TaskID,
-					"state":        rec.Status,
-					"status":       rec.Status,
-					"project_id":   rec.ProjectID,
-					"created_at":   rec.CreatedAt,
-				},
-			})
-			return
-		}
-		if call.Name == "photocraft.document.inspect" {
-			projectID, _ := call.Arguments["project_id"].(string)
-			revID, _ := call.Arguments["source_revision_id"].(string)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"jsonrpc": "2.0",
-				"id":      rpc.ID,
-				"result": map[string]any{
-					"project_id":         projectID,
-					"source_revision_id": revID,
-					"operator_app_id":    s.Spec.AppID,
-					"layers":             []any{},
-				},
-			})
+			if upstream := strings.TrimSpace(s.UpstreamMCPURL); upstream != "" && strings.HasPrefix(opID, "op_") {
+				s.callAndWriteUpstreamTool(w, r, rpc.ID, upstream, call.Name, call.Arguments)
+				return
+			}
+			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "OPERATION_NOT_FOUND", "OPERATION_NOT_FOUND")
 			return
 		}
 
-		projectID, _ := call.Arguments["project_id"].(string)
-		idemKey, _ := call.Arguments["idempotency_key"].(string)
-		params := cloneWithoutKeys(call.Arguments, "idempotency_key")
-		params["tool"] = call.Name
-		rec, _, err := s.submitTask(r.Context(), "mcp", userID, orgID, strings.TrimSpace(projectID), strings.TrimSpace(idemKey), params)
-		if err != nil {
-			if errors.Is(err, ErrIdempotencyConflict) {
-				writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32009, "message": "IDEMPOTENCY_CONFLICT"}})
-				return
-			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
+		projectID := strings.TrimSpace(asString(call.Arguments["project_id"]))
+		if hdrProj := strings.TrimSpace(r.Header.Get("X-Project-Id")); hdrProj != "" && projectID != "" && hdrProj != projectID {
+			writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", "project_scope_mismatch")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      rpc.ID,
-			"result": map[string]any{
-				"operation_id":    rec.TaskID,
-				"task_id":         rec.TaskID,
-				"idempotency_key": rec.IdempotencyKey,
-				"state":           "running",
-				"status":          rec.Status,
-				"operator_app_id": s.Spec.AppID,
-				"tool":            call.Name,
-				"created_at":      rec.CreatedAt,
-			},
-		})
+		revID := strings.TrimSpace(asString(call.Arguments["source_revision_id"]))
+		srcFile := strings.TrimSpace(asString(call.Arguments["source_file_id"]))
+		srcArt := strings.TrimSpace(asString(call.Arguments["source_artifact_id"]))
+		if call.Name == "photocraft.composite_patch" {
+			if err := validateROIBoxArg(call.Arguments["roi_box"]); err != nil {
+				st, code := ErrorCodeOf(err)
+				writeMCPToolError(w, st, rpc.ID, code, err.Error())
+				return
+			}
+		}
+		resolvedRev, resolvedArt, aclErr := s.verifyAdmission(r.Context(), userID, orgID, projectID, revID, srcFile, srcArt, true)
+		if aclErr != nil {
+			st, code := ErrorCodeOf(aclErr)
+			writeMCPToolError(w, st, rpc.ID, code, aclErr.Error())
+			return
+		}
+
+		if call.Name == "photocraft.document.inspect" {
+			if upstream := strings.TrimSpace(s.UpstreamMCPURL); upstream != "" {
+				s.callAndWriteUpstreamTool(w, r, rpc.ID, upstream, call.Name, call.Arguments)
+				return
+			}
+			writeMCPToolResult(w, http.StatusOK, rpc.ID, map[string]any{
+				"project_id":         projectID,
+				"source_revision_id": revID,
+				"operator_app_id":    s.Spec.AppID,
+				"layers":             []any{},
+			}, false)
+			return
+		}
+
+		idemKey := strings.TrimSpace(asString(call.Arguments["idempotency_key"]))
+		params := cloneWithoutKeys(call.Arguments, "idempotency_key")
+		params["tool"] = call.Name
+		if resolvedRev != "" && asString(params["source_revision_id"]) == "" {
+			params["source_revision_id"] = resolvedRev
+		}
+		if resolvedArt != "" && asString(params["source_artifact_id"]) == "" {
+			params["resolved_artifact_id"] = resolvedArt
+		}
+		rec, replayed, err := s.submitTask(r.Context(), "mcp", userID, orgID, projectID, idemKey, params)
+		if err != nil {
+			st, code := ErrorCodeOf(err)
+			writeMCPToolError(w, st, rpc.ID, code, err.Error())
+			return
+		}
+		if !replayed && s.hasExecutionBackend() {
+			s.StepQueue(r.Context())
+			s.NotifyWorker()
+			if updated, ok, gErr := s.getTask(r.Context(), orgID, rec.TaskID); gErr == nil && ok {
+				rec = updated
+			}
+		}
+		writeMCPToolResult(w, http.StatusOK, rpc.ID, map[string]any{
+			"operation_id":    rec.TaskID,
+			"task_id":         rec.TaskID,
+			"idempotency_key": rec.IdempotencyKey,
+			"state":           mapTaskStatusToOpState(rec.Status),
+			"status":          rec.Status,
+			"operator_app_id": s.Spec.AppID,
+			"tool":            call.Name,
+			"project_id":      rec.ProjectID,
+			"created_at":      rec.CreatedAt,
+		}, false)
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
 	}
 }
 
-func (s *Server) forwardUpstreamMCP(w http.ResponseWriter, r *http.Request, upstream string, rawBody []byte) {
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstream, bytes.NewReader(rawBody))
+func (s *Server) callAndWriteUpstreamTool(w http.ResponseWriter, r *http.Request, rpcID any, upstream, toolName string, arguments map[string]any) {
+	payload, isErr, status, err := s.callUpstreamTool(r.Context(), upstream, r.Header.Get("X-User-Id"), r.Header.Get("X-Organization-Id"), r.Header.Get("X-Request-Id"), toolName, arguments)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "UPSTREAM_INVALID", err.Error())
+		writeMCPToolError(w, http.StatusBadGateway, rpcID, "UPSTREAM_UNAVAILABLE", err.Error())
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-User-Id", r.Header.Get("X-User-Id"))
-	req.Header.Set("X-Organization-Id", r.Header.Get("X-Organization-Id"))
-	if reqID := r.Header.Get("X-Request-Id"); reqID != "" {
-		req.Header.Set("X-Request-Id", reqID)
+	if isErr {
+		if status < 400 {
+			status = http.StatusBadRequest
+			if errObj, ok := payload["error"].(map[string]any); ok {
+				if hs, ok := errObj["http_status"].(float64); ok && hs >= 400 {
+					status = int(hs)
+				}
+			}
+		}
+		writeMCPToolResult(w, status, rpcID, payload, true)
+		return
 	}
+	writeMCPToolResult(w, http.StatusOK, rpcID, payload, false)
+}
+
+func (s *Server) callUpstreamTool(ctx context.Context, upstream, userID, orgID, reqID, toolName string, arguments map[string]any) (map[string]any, bool, int, error) {
+	if reqID == "" {
+		reqID = newUUIDv7()
+	}
+	rpcBody, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      toolName,
+			"arguments": arguments,
+		},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstream, bytes.NewReader(rpcBody))
+	if err != nil {
+		return nil, false, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", userID)
+	req.Header.Set("X-Organization-Id", orgID)
+	req.Header.Set("X-Request-Id", reqID)
 	if tok := strings.TrimSpace(s.UpstreamMCPToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
-	} else if auth := r.Header.Get("Authorization"); auth != "" {
-		req.Header.Set("Authorization", auth)
 	}
 	cli := s.HTTPClient
 	if cli == nil {
@@ -656,14 +775,29 @@ func (s *Server) forwardUpstreamMCP(w http.ResponseWriter, r *http.Request, upst
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "UPSTREAM_UNAVAILABLE", err.Error())
-		return
+		return nil, false, 0, err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(out)
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	var env struct {
+		Result map[string]any `json:"result"`
+		Error  map[string]any `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return nil, true, resp.StatusCode, errors.New("invalid upstream mcp json")
+	}
+	if env.Error != nil {
+		return map[string]any{"error": env.Error}, true, resp.StatusCode, nil
+	}
+	if env.Result == nil {
+		return map[string]any{}, resp.StatusCode >= 400, resp.StatusCode, nil
+	}
+	isErr, _ := env.Result["isError"].(bool)
+	if sc, ok := env.Result["structuredContent"].(map[string]any); ok && len(sc) > 0 {
+		return sc, isErr, resp.StatusCode, nil
+	}
+	cleaned := cloneWithoutKeys(env.Result, "content", "structuredContent", "isError")
+	return cleaned, isErr, resp.StatusCode, nil
 }
 
 func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectID, idemKey string, params map[string]any) (TaskRecord, bool, error) {
@@ -740,24 +874,385 @@ func (s *Server) getTask(ctx context.Context, orgID, taskID string) (TaskRecord,
 	return TaskRecord{}, false, nil
 }
 
-type HTTPRuntimeForwarder struct {
-	BaseURL   string
-	AppID     string
-	TokenPath string
-	Client    *http.Client
+func (s *Server) listActiveTasks(ctx context.Context) ([]TaskRecord, error) {
+	if s.Store != nil {
+		return s.Store.ListActive(ctx)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]TaskRecord, 0)
+	for _, t := range s.tasks {
+		if t.Status == "queued" || t.Status == "running" {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) updateTask(ctx context.Context, rec TaskRecord) error {
+	rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if s.Store != nil {
+		return s.Store.Update(ctx, rec)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.tasks {
+		if s.tasks[i].OrganizationID == rec.OrganizationID && s.tasks[i].TaskID == rec.TaskID {
+			s.tasks[i] = rec
+			return nil
+		}
+	}
+	return nil
+}
+
+func (s *Server) isStoppedNow(ctx context.Context) bool {
+	return s.IsStopped != nil && s.IsStopped(ctx)
+}
+
+func (s *Server) hasExecutionBackend() bool {
+	return s.Runtime != nil || strings.TrimSpace(s.UpstreamMCPURL) != ""
+}
+
+func (s *Server) effectiveJobTemplateDigest() string {
+	if d := strings.TrimSpace(s.JobTemplateDigest); d != "" {
+		return d
+	}
+	if d := strings.TrimSpace(os.Getenv("PHOTOCRAFT_JOB_TEMPLATE_DIGEST")); d != "" {
+		return d
+	}
+	img := strings.TrimSpace(s.JobTemplateImage)
+	if img == "" {
+		img = strings.TrimSpace(os.Getenv("PHOTOCRAFT_JOB_TEMPLATE_IMAGE"))
+	}
+	if img == "" {
+		img = "registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:photocraft-v" + s.EffectiveAppVersion()
+	}
+	return DefaultRetouchTemplateDigest(img)
+}
+
+func (s *Server) verifyAdmission(ctx context.Context, userID, orgID, projectID, revID, srcFileID, srcArtID string, requireProject bool) (string, string, error) {
+	if err := validateSourceReferenceToken(srcFileID); err != nil {
+		return "", "", err
+	}
+	if err := validateSourceReferenceToken(srcArtID); err != nil {
+		return "", "", err
+	}
+	if requireProject && strings.TrimSpace(projectID) == "" {
+		return "", "", &ControlError{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Message: "project_id is required"}
+	}
+	if s.ProjectACL != nil {
+		return s.ProjectACL.VerifyProjectAccess(ctx, userID, orgID, projectID, revID, srcFileID, srcArtID)
+	}
+	return revID, firstNonEmpty(srcArtID, srcFileID), nil
+}
+
+// FailQueuedTasks immediately marks all unstarted queued tasks as failed with APP_STOPPED (D2),
+// while preserving already-running tasks so their active K8s Jobs & commits complete cleanly.
+func (s *Server) FailQueuedTasks(ctx context.Context, code, message string) int {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	return s.failQueuedTasksLocked(ctx, code, message)
+}
+
+func (s *Server) failQueuedTasksLocked(ctx context.Context, code, message string) int {
+	active, err := s.listActiveTasks(ctx)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, rec := range active {
+		if rec.Status != "queued" {
+			continue
+		}
+		if rec.Result == nil {
+			rec.Result = map[string]any{}
+		}
+		rec.Status = "failed"
+		rec.Result["error_code"] = code
+		rec.Result["message"] = message
+		rec.Result["error"] = map[string]any{"code": code, "message": message}
+		if s.updateTask(ctx, rec) == nil {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *Server) NotifyWorker() {
+	if s.wakeCh == nil {
+		return
+	}
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) StartWorker(ctx context.Context) {
+	s.workerOnce.Do(func() {
+		interval := s.WorkerInterval
+		if interval <= 0 {
+			interval = 900 * time.Millisecond
+		}
+		if s.wakeCh == nil {
+			s.wakeCh = make(chan struct{}, 1)
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.wakeCh:
+					stepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					s.StepQueue(stepCtx)
+					cancel()
+				case <-ticker.C:
+					stepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					s.StepQueue(stepCtx)
+					cancel()
+				}
+			}
+		}()
+	})
+}
+
+// StepQueue performs one serialized scheduling cycle:
+// 1. If stopped, fail unstarted queued tasks with APP_STOPPED (D2).
+// 2. Poll in-flight running tasks (K8s Job status + upstream PhotoCraft commit) to terminal state.
+// 3. Dispatch queued tasks in FIFO order via Runtime CreateJob; on 409 CONCURRENCY_EXCEEDED keep task queued.
+func (s *Server) StepQueue(ctx context.Context) {
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+
+	stopped := s.isStoppedNow(ctx)
+	if stopped {
+		s.failQueuedTasksLocked(ctx, "APP_STOPPED", "application is stopped")
+	}
+
+	active, err := s.listActiveTasks(ctx)
+	if err != nil || len(active) == 0 {
+		return
+	}
+
+	jobStates := map[string]string{}
+	if s.Runtime != nil {
+		if st, raw, jErr := s.Runtime.Forward(ctx, http.MethodGet, "jobs", nil); jErr == nil && st >= 200 && st < 300 {
+			var doc struct {
+				Items []struct {
+					Name   string `json:"name"`
+					Status string `json:"status"`
+					State  string `json:"state"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(raw, &doc) == nil {
+				for _, it := range doc.Items {
+					val := strings.ToLower(firstNonEmpty(it.Status, it.State))
+					jobStates[it.Name] = val
+				}
+			}
+		}
+	}
+
+	runningCount := 0
+	for _, rec := range active {
+		if rec.Status != "running" {
+			continue
+		}
+		if rec.Result == nil {
+			rec.Result = map[string]any{}
+		}
+		jobName := asString(rec.Result["job_name"])
+		if jobName == "" {
+			jobName = deterministicJobName(s.Spec.AppID, rec.TaskID)
+		}
+		jobDone := s.Runtime == nil
+		jobFailed := false
+		if s.Runtime != nil {
+			switch jobStates[jobName] {
+			case "succeeded", "completed":
+				jobDone = true
+			case "failed":
+				jobFailed = true
+			}
+		}
+		if jobFailed {
+			rec.Status = "failed"
+			rec.Result["error_code"] = "JOB_EXECUTION_FAILED"
+			rec.Result["message"] = "photocraft kubernetes job failed"
+			rec.Result["error"] = map[string]any{"code": "JOB_EXECUTION_FAILED", "message": "photocraft kubernetes job failed"}
+			_ = s.updateTask(ctx, rec)
+			continue
+		}
+
+		upstream := strings.TrimSpace(s.UpstreamMCPURL)
+		upOpID := asString(rec.Result["upstream_operation_id"])
+		upDone := upstream == ""
+		if upstream != "" && upOpID != "" {
+			upPayload, isErr, _, uErr := s.callUpstreamTool(ctx, upstream, rec.UserID, rec.OrganizationID, "", "photocraft.operation.get", map[string]any{"operation_id": upOpID})
+			if uErr == nil {
+				if isErr {
+					errCode, errMsg := extractUpstreamErr(upPayload)
+					rec.Status = "failed"
+					rec.Result["error_code"] = errCode
+					rec.Result["message"] = errMsg
+					rec.Result["error"] = map[string]any{"code": errCode, "message": errMsg}
+					_ = s.updateTask(ctx, rec)
+					continue
+				}
+				switch strings.ToLower(asString(upPayload["state"])) {
+				case "completed", "succeeded":
+					upDone = true
+					if innerRes, ok := upPayload["result"].(map[string]any); ok {
+						for k, v := range innerRes {
+							rec.Result[k] = v
+						}
+					}
+					if prov, ok := upPayload["provenance"].(map[string]any); ok {
+						rec.Result["provenance"] = prov
+					}
+				case "failed", "cancelled":
+					errCode, errMsg := extractUpstreamErr(upPayload)
+					rec.Status = "failed"
+					rec.Result["error_code"] = errCode
+					rec.Result["message"] = errMsg
+					rec.Result["error"] = map[string]any{"code": errCode, "message": errMsg}
+					if s.Runtime != nil && jobName != "" && jobStates[jobName] == "active" {
+						_, _, _ = s.Runtime.Forward(ctx, http.MethodDelete, "jobs/"+jobName, nil)
+					}
+					_ = s.updateTask(ctx, rec)
+					continue
+				}
+			}
+		}
+
+		if jobDone && upDone {
+			rec.Status = "succeeded"
+			populateTaskPreviews(&rec)
+			_ = s.updateTask(ctx, rec)
+			continue
+		}
+		runningCount++
+	}
+
+	if stopped || !s.hasExecutionBackend() {
+		return
+	}
+
+	for _, rec := range active {
+		if rec.Status != "queued" {
+			continue
+		}
+		if s.Runtime == nil && runningCount >= 1 {
+			break
+		}
+		jobName := deterministicJobName(s.Spec.AppID, rec.TaskID)
+		if s.Runtime != nil {
+			createReq := map[string]any{
+				"taskId":         rec.TaskID,
+				"template":       "retouch",
+				"templateDigest": s.effectiveJobTemplateDigest(),
+				"params":         buildRetouchJobParams(rec),
+			}
+			rawReq, _ := json.Marshal(createReq)
+			st, rawResp, jErr := s.Runtime.Forward(ctx, http.MethodPost, "jobs", rawReq)
+			if jErr != nil {
+				break
+			}
+			if st == http.StatusConflict {
+				code := parseRuntimeErrorCode(rawResp)
+				if code == "APP_STOPPED" {
+					s.failQueuedTasksLocked(ctx, "APP_STOPPED", "application is stopped")
+					return
+				}
+				if code == "CONCURRENCY_EXCEEDED" {
+					// Max concurrency (1) reached: keep remaining tasks in status="queued" for sequential auto-dispatch.
+					break
+				}
+			}
+			if st < 200 || st >= 300 {
+				code := firstNonEmpty(parseRuntimeErrorCode(rawResp), "RUNTIME_JOB_REJECTED")
+				if rec.Result == nil {
+					rec.Result = map[string]any{}
+				}
+				rec.Status = "failed"
+				rec.Result["error_code"] = code
+				rec.Result["message"] = string(bytes.TrimSpace(rawResp))
+				rec.Result["error"] = map[string]any{"code": code, "message": rec.Result["message"]}
+				_ = s.updateTask(ctx, rec)
+				continue
+			}
+			var createdDoc struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(rawResp, &createdDoc) == nil && strings.TrimSpace(createdDoc.Name) != "" {
+				jobName = strings.TrimSpace(createdDoc.Name)
+			}
+		}
+
+		if rec.Result == nil {
+			rec.Result = map[string]any{}
+		}
+		rec.Result["job_name"] = jobName
+
+		if upstream := strings.TrimSpace(s.UpstreamMCPURL); upstream != "" {
+			toolName, toolArgs := buildUpstreamToolCall(rec)
+			upPayload, isErr, _, uErr := s.callUpstreamTool(ctx, upstream, rec.UserID, rec.OrganizationID, "", toolName, toolArgs)
+			if uErr != nil {
+				rec.Status = "failed"
+				rec.Result["error_code"] = "UPSTREAM_UNAVAILABLE"
+				rec.Result["message"] = uErr.Error()
+				rec.Result["error"] = map[string]any{"code": "UPSTREAM_UNAVAILABLE", "message": uErr.Error()}
+				if s.Runtime != nil {
+					_, _, _ = s.Runtime.Forward(ctx, http.MethodDelete, "jobs/"+jobName, nil)
+				}
+				_ = s.updateTask(ctx, rec)
+				continue
+			}
+			if isErr {
+				errCode, errMsg := extractUpstreamErr(upPayload)
+				rec.Status = "failed"
+				rec.Result["error_code"] = errCode
+				rec.Result["message"] = errMsg
+				rec.Result["error"] = map[string]any{"code": errCode, "message": errMsg}
+				if s.Runtime != nil {
+					_, _, _ = s.Runtime.Forward(ctx, http.MethodDelete, "jobs/"+jobName, nil)
+				}
+				_ = s.updateTask(ctx, rec)
+				continue
+			}
+			rec.Result["upstream_operation_id"] = asString(upPayload["operation_id"])
+		}
+
+		rec.Status = "running"
+		_ = s.updateTask(ctx, rec)
+		runningCount++
+	}
 }
 
 func NewDefaultRuntimeForwarder(appID string) *HTTPRuntimeForwarder {
+	baseURL := strings.TrimSpace(os.Getenv("STATION_RUNTIME_URL"))
+	if baseURL == "" {
+		return nil
+	}
 	tokenPath := os.Getenv("OPERATOR_ENGINE_TOKEN_PATH")
 	if tokenPath == "" {
 		tokenPath = "/var/run/secrets/verdantflare/operator-engine/token"
 	}
 	return &HTTPRuntimeForwarder{
-		BaseURL:   os.Getenv("STATION_RUNTIME_URL"),
+		BaseURL:   baseURL,
 		AppID:     appID,
 		TokenPath: tokenPath,
 		Client:    &http.Client{Timeout: 15 * time.Second},
 	}
+}
+
+type HTTPRuntimeForwarder struct {
+	BaseURL   string
+	AppID     string
+	TokenPath string
+	Client    *http.Client
 }
 
 func (f *HTTPRuntimeForwarder) Forward(ctx context.Context, method, subPath string, body []byte) (int, []byte, error) {
@@ -811,11 +1306,203 @@ func computeDigest(params map[string]any) string {
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]any{"code": code, "errorCode": code, "message": msg})
+	writeJSON(w, status, map[string]any{"code": code, "errorCode": code, "error_code": code, "message": msg})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeMCPToolResult(w http.ResponseWriter, status int, id any, structured map[string]any, isError bool) {
+	if structured == nil {
+		structured = map[string]any{}
+	}
+	textBytes, _ := json.Marshal(structured)
+	writeJSON(w, status, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result": map[string]any{
+			"content": []map[string]any{
+				{"type": "text", "text": string(textBytes)},
+			},
+			"structuredContent": structured,
+			"isError":           isError,
+		},
+	})
+}
+
+func writeMCPToolError(w http.ResponseWriter, status int, id any, code, message string) {
+	errObj := map[string]any{
+		"code":        code,
+		"error_code":  code,
+		"message":     message,
+		"http_status": status,
+	}
+	writeMCPToolResult(w, status, id, map[string]any{
+		"code":       code,
+		"error_code": code,
+		"message":    message,
+		"error":      errObj,
+	}, true)
+}
+
+func asString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func mapTaskStatusToOpState(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "queued":
+		return "queued"
+	case "running", "executing":
+		return "executing"
+	case "succeeded", "completed":
+		return "completed"
+	case "failed":
+		return "failed"
+	default:
+		return status
+	}
+}
+
+func populateTaskPreviews(rec *TaskRecord) {
+	if rec == nil || rec.Result == nil {
+		return
+	}
+	if rec.InputPreviewURL == "" {
+		rec.InputPreviewURL = firstNonEmpty(asString(rec.Result["input_preview_url"]), asString(rec.Result["inputPreviewUrl"]))
+	}
+	if rec.OutputPreviewURL == "" {
+		rec.OutputPreviewURL = firstNonEmpty(asString(rec.Result["output_preview_url"]), asString(rec.Result["outputPreviewUrl"]))
+	}
+}
+
+func buildOperationGetPayload(rec TaskRecord) map[string]any {
+	out := map[string]any{
+		"operation_id":    rec.TaskID,
+		"task_id":         rec.TaskID,
+		"state":           mapTaskStatusToOpState(rec.Status),
+		"status":          rec.Status,
+		"project_id":      rec.ProjectID,
+		"operator_app_id": rec.AppID,
+		"created_at":      rec.CreatedAt,
+		"updated_at":      rec.UpdatedAt,
+	}
+	if len(rec.Result) > 0 {
+		out["result"] = rec.Result
+		if rev := asString(rec.Result["new_revision_id"]); rev != "" {
+			out["new_revision_id"] = rev
+		}
+		if arts, ok := rec.Result["artifacts"]; ok {
+			out["artifacts"] = arts
+		}
+		if prov, ok := rec.Result["provenance"]; ok {
+			out["provenance"] = prov
+		}
+	}
+	if rec.Status == "failed" {
+		code := firstNonEmpty(asString(rec.Result["error_code"]), "EXECUTION_FAILED")
+		msg := firstNonEmpty(asString(rec.Result["message"]), code)
+		out["error_code"] = code
+		out["error"] = map[string]any{"code": code, "message": msg}
+	}
+	return out
+}
+
+func buildRetouchJobParams(rec TaskRecord) map[string]any {
+	op := strings.TrimPrefix(strings.TrimSpace(asString(rec.Params["tool"])), "photocraft.")
+	if op == "" {
+		op = strings.TrimSpace(asString(rec.Params["operation"]))
+	}
+	switch op {
+	case "portrait_retouch", "color_grade", "apply_sfx_makeup", "add_atmosphere", "composite_patch", "export_review":
+	default:
+		op = "portrait_retouch"
+	}
+	art := firstNonEmpty(
+		asString(rec.Params["resolved_artifact_id"]),
+		asString(rec.Params["source_artifact_id"]),
+		asString(rec.Params["input_artifact"]),
+		asString(rec.Params["source_file_id"]),
+	)
+	outFmt := strings.ToLower(strings.TrimSpace(asString(rec.Params["output_format"])))
+	switch outFmt {
+	case "png", "psd", "webp":
+	default:
+		outFmt = "psd"
+	}
+	proj := strings.TrimSpace(rec.ProjectID)
+	if proj == "" {
+		proj = "default"
+	}
+	return map[string]any{
+		"project_id":     proj,
+		"input_artifact": sanitizeJobArtifactToken(art),
+		"operation":      op,
+		"output_format":  outFmt,
+	}
+}
+
+func buildUpstreamToolCall(rec TaskRecord) (string, map[string]any) {
+	tool := strings.TrimSpace(asString(rec.Params["tool"]))
+	if tool == "" {
+		op := firstNonEmpty(asString(rec.Params["operation"]), "portrait_retouch")
+		if strings.HasPrefix(op, "photocraft.") {
+			tool = op
+		} else {
+			tool = "photocraft." + op
+		}
+	}
+	args := cloneWithoutKeys(rec.Params, "tool", "operation", "output_format", "input_artifact", "resolved_artifact_id")
+	args["project_id"] = rec.ProjectID
+	if asString(args["idempotency_key"]) == "" {
+		args["idempotency_key"] = firstNonEmpty(rec.IdempotencyKey, rec.TaskID)
+	}
+	if asString(args["source_artifact_id"]) == "" && asString(args["source_file_id"]) == "" {
+		if inArt := firstNonEmpty(asString(rec.Params["resolved_artifact_id"]), asString(rec.Params["input_artifact"])); inArt != "" {
+			args["source_artifact_id"] = inArt
+		}
+	}
+	return tool, args
+}
+
+func extractUpstreamErr(payload map[string]any) (string, string) {
+	if errMap, ok := payload["error"].(map[string]any); ok {
+		code := firstNonEmpty(asString(errMap["code"]), asString(errMap["error_code"]), "UPSTREAM_FAILED")
+		msg := firstNonEmpty(asString(errMap["message"]), code)
+		return code, msg
+	}
+	code := firstNonEmpty(asString(payload["error_code"]), asString(payload["code"]), "UPSTREAM_FAILED")
+	msg := firstNonEmpty(asString(payload["message"]), code)
+	return code, msg
+}
+
+func validateROIBoxArg(raw any) error {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) != 4 {
+		return &ControlError{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Message: "roi_box must be [x1, y1, x2, y2]"}
+	}
+	var vals [4]int
+	for i, item := range arr {
+		switch n := item.(type) {
+		case float64:
+			if n != float64(int(n)) {
+				return &ControlError{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Message: "roi_box coordinates must be integers"}
+			}
+			vals[i] = int(n)
+		case int:
+			vals[i] = n
+		default:
+			return &ControlError{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Message: "roi_box coordinates must be integers"}
+		}
+	}
+	if vals[0] < 0 || vals[1] < 0 || vals[2] <= vals[0] || vals[3] <= vals[1] {
+		return &ControlError{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Message: "invalid roi_box coordinates"}
+	}
+	return nil
 }

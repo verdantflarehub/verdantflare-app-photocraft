@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -154,6 +155,16 @@ func (db *fakePGDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row
 func (db *fakePGDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if strings.Contains(sql, "status IN ('queued', 'running')") {
+		var out [][]byte
+		for i := 0; i < len(db.rows); i++ {
+			row := db.rows[i]
+			if row.status == "queued" || row.status == "running" {
+				out = append(out, []byte(row.recordJSON))
+			}
+		}
+		return &sliceRows{items: out}, nil
+	}
 	orgID := args[0].(string)
 	projID := ""
 	if len(args) > 1 {
@@ -376,5 +387,249 @@ func TestPostgresLedgerReinstallRecoveryEtcdAndStudioBundleParity(t *testing.T) 
 				t.Fatalf("invalid etcd registration payload: %s err=%v", putVal, err)
 			}
 		})
+	}
+}
+
+type fakeRuntimeJobs struct {
+	mu      sync.Mutex
+	stopped bool
+	maxConc int
+	jobs    []struct {
+		name   string
+		status string
+	}
+	concurrRejects int
+}
+
+func (f *fakeRuntimeJobs) Forward(_ context.Context, method, subPath string, body []byte) (int, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if method == http.MethodPost && subPath == "warm" {
+		if f.stopped {
+			return http.StatusConflict, []byte(`{"error_code":"APP_STOPPED"}`), nil
+		}
+		return http.StatusConflict, []byte(`{"error_code":"LEASE_REQUIRED"}`), nil
+	}
+	if method == http.MethodGet && subPath == "jobs" {
+		items := make([]map[string]any, 0, len(f.jobs))
+		for _, j := range f.jobs {
+			items = append(items, map[string]any{"name": j.name, "status": j.status})
+		}
+		raw, _ := json.Marshal(map[string]any{"items": items})
+		return http.StatusOK, raw, nil
+	}
+	if method == http.MethodPost && subPath == "jobs" {
+		if f.stopped {
+			return http.StatusConflict, []byte(`{"error_code":"APP_STOPPED"}`), nil
+		}
+		var req struct {
+			TaskID         string         `json:"taskId"`
+			Template       string         `json:"template"`
+			TemplateDigest string         `json:"templateDigest"`
+			Params         map[string]any `json:"params"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil || req.Template != "retouch" || !strings.HasPrefix(req.TemplateDigest, "sha256:") {
+			return http.StatusBadRequest, []byte(`{"error_code":"TEMPLATE_PARAM_REJECTED"}`), nil
+		}
+		active := 0
+		jobName := deterministicJobName("photocraft", req.TaskID)
+		for _, j := range f.jobs {
+			if j.name == jobName {
+				raw, _ := json.Marshal(map[string]any{"name": j.name, "status": j.status})
+				return http.StatusOK, raw, nil
+			}
+			if j.status == "active" {
+				active++
+			}
+		}
+		if active >= f.maxConc {
+			f.concurrRejects++
+			return http.StatusConflict, []byte(`{"error_code":"CONCURRENCY_EXCEEDED","message":"template max concurrency reached"}`), nil
+		}
+		f.jobs = append(f.jobs, struct {
+			name   string
+			status string
+		}{name: jobName, status: "active"})
+		raw, _ := json.Marshal(map[string]any{"name": jobName, "status": "active"})
+		return http.StatusCreated, raw, nil
+	}
+	return http.StatusNotFound, []byte(`{"error_code":"NOT_FOUND"}`), nil
+}
+
+func (f *fakeRuntimeJobs) markJobSucceeded(jobName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.jobs {
+		if f.jobs[i].name == jobName {
+			f.jobs[i].status = "succeeded"
+		}
+	}
+}
+
+func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
+	db := &fakePGDB{}
+	store, err := NewPostgresTaskStore(context.Background(), db, "app_photocraft")
+	if err != nil {
+		t.Fatalf("NewPostgresTaskStore: %v", err)
+	}
+
+	// Fake app-project ACL endpoint: only org-ok + prj-xie + file-xie is authorized
+	projSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Organization-Id") != "org-ok" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var body struct {
+			ProjectID string `json:"project_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.ProjectID != "prj-xie" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"revision_id":"rev-xie-1","manifest":{"files":[{"file_id":"file-xie","path":"xie/portrait.png","content_ref":{"store_id":"s1","artifact_id":"art-xie-1","version_id":"v1"}}]}}`))
+	}))
+	defer projSrv.Close()
+
+	// Fake upstream photocraft-mcp-server
+	var upMu sync.Mutex
+	upSeq := 0
+	upOps := map[string]map[string]any{}
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			ID     any `json:"id"`
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		upMu.Lock()
+		defer upMu.Unlock()
+		if rpc.Params.Name == "photocraft.operation.get" {
+			opID, _ := rpc.Params.Arguments["operation_id"].(string)
+			doc := upOps[opID]
+			raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"structuredContent": doc, "isError": false}})
+			_, _ = w.Write(raw)
+			return
+		}
+		upSeq++
+		opID := "op_test_" + string(rune('0'+upSeq))
+		revID := "rev-out-" + string(rune('0'+upSeq))
+		upOps[opID] = map[string]any{
+			"operation_id": opID,
+			"state":        "completed",
+			"result": map[string]any{
+				"project_id":         "prj-xie",
+				"new_revision_id":    revID,
+				"artifacts":          map[string]any{"png": map[string]any{"artifact_id": "art-out-" + string(rune('0'+upSeq))}},
+				"input_preview_url":  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+				"output_preview_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+			},
+		}
+		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"operation_id": opID, "state": "queued"}})
+		_, _ = w.Write(raw)
+	}))
+	defer upSrv.Close()
+
+	rt := &fakeRuntimeJobs{maxConc: 1}
+	stopGate := &RuntimeStopGate{Runtime: rt, TTL: 1 * time.Millisecond}
+
+	srv := NewServer(PhotoCraftSpec())
+	srv.Store = store
+	srv.Runtime = rt
+	srv.IsStopped = stopGate.IsStopped
+	srv.ProjectACL = &AppProjectACLClient{BaseURL: projSrv.URL, ServiceToken: "proj-tok"}
+	srv.UpstreamMCPURL = upSrv.URL
+	srv.UpstreamMCPToken = "int-tok"
+
+	// 1. Unauthorized org & nonexistent project rejected BEFORE inserting any PG row!
+	badCall := `{"jsonrpc":"2.0","id":"acl-1","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-acl-1"}}}`
+	reqDeny := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(badCall))
+	reqDeny.Header.Set("X-User-Id", "u1")
+	reqDeny.Header.Set("X-Organization-Id", "org-wrong")
+	wDeny := httptest.NewRecorder()
+	srv.ServeHTTP(wDeny, reqDeny)
+	if wDeny.Code != http.StatusForbidden || strings.Contains(wDeny.Body.String(), `"error":{`) && !strings.Contains(wDeny.Body.String(), `"structuredContent"`) {
+		t.Fatalf("expected 403 CallToolResult error, got %d %s", wDeny.Code, wDeny.Body.String())
+	}
+	if len(db.rows) != 0 {
+		t.Fatalf("ACL rejection must insert 0 PG rows, found %d", len(db.rows))
+	}
+
+	// 2. Submit 2 concurrent tasks (> maxConcurrency=1): Task 1 runs, Task 2 hits 409 CONCURRENCY_EXCEEDED and stays queued!
+	call1 := `{"jsonrpc":"2.0","id":"c-1","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-c1"}}}`
+	call2 := `{"jsonrpc":"2.0","id":"c-2","method":"tools/call","params":{"name":"photocraft.color_grade","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-c2"}}}`
+	submitMCP := func(body string) map[string]any {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
+		req.Header.Set("X-User-Id", "u1")
+		req.Header.Set("X-Organization-Id", "org-ok")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("submit failed: %d %s", w.Code, w.Body.String())
+		}
+		var env map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if _, hasTopErr := env["error"]; hasTopErr {
+			t.Fatalf("MCP tools/call must never emit top-level JSON-RPC error: %s", w.Body.String())
+		}
+		res := env["result"].(map[string]any)
+		return res["structuredContent"].(map[string]any)
+	}
+	sc1 := submitMCP(call1)
+	sc2 := submitMCP(call2)
+	task1ID := sc1["task_id"].(string)
+	task2ID := sc2["task_id"].(string)
+	if sc1["status"] != "running" {
+		t.Fatalf("expected task1 running, got %v", sc1)
+	}
+	if sc2["status"] != "queued" || rt.concurrRejects == 0 {
+		t.Fatalf("expected task2 to stay queued on 409 CONCURRENCY_EXCEEDED, got status=%v rejects=%d", sc2["status"], rt.concurrRejects)
+	}
+
+	// 3. Complete Job 1 -> StepQueue marks Task 1 succeeded (with Split Slider preview URLs) and auto-dispatches Task 2!
+	rt.markJobSucceeded(deterministicJobName("photocraft", task1ID))
+	srv.StepQueue(context.Background())
+
+	wGet1 := httptest.NewRecorder()
+	reqGet1 := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+task1ID, nil)
+	reqGet1.Header.Set("X-User-Id", "u1")
+	reqGet1.Header.Set("X-Organization-Id", "org-ok")
+	srv.ServeHTTP(wGet1, reqGet1)
+	var rec1 TaskRecord
+	_ = json.Unmarshal(wGet1.Body.Bytes(), &rec1)
+	if rec1.Status != "succeeded" || !strings.HasPrefix(rec1.InputPreviewURL, "data:image/") || !strings.HasPrefix(rec1.OutputPreviewURL, "data:image/") {
+		t.Fatalf("task1 expected succeeded with preview data URLs, got %+v", rec1)
+	}
+
+	rec2Mid, _, _ := srv.getTask(context.Background(), "org-ok", task2ID)
+	if rec2Mid.Status != "running" {
+		t.Fatalf("expected task2 auto-dispatched to running after task1 finished, got %s", rec2Mid.Status)
+	}
+
+	// 4. Test D2 stop drain: enqueue Task 3 (stays queued behind Task 2), then stop app -> Task 3 immediately fails APP_STOPPED, while running Task 2 completes!
+	call3 := `{"jsonrpc":"2.0","id":"c-3","method":"tools/call","params":{"name":"photocraft.export_review","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-c3"}}}`
+	sc3 := submitMCP(call3)
+	task3ID := sc3["task_id"].(string)
+	if sc3["status"] != "queued" {
+		t.Fatalf("expected task3 queued behind task2, got %v", sc3["status"])
+	}
+
+	rt.mu.Lock()
+	rt.stopped = true
+	rt.mu.Unlock()
+	time.Sleep(3 * time.Millisecond)
+
+	rt.markJobSucceeded(deterministicJobName("photocraft", task2ID))
+	srv.StepQueue(context.Background())
+
+	rec3End, _, _ := srv.getTask(context.Background(), "org-ok", task3ID)
+	rec2End, _, _ := srv.getTask(context.Background(), "org-ok", task2ID)
+	if rec3End.Status != "failed" || rec3End.Result["error_code"] != "APP_STOPPED" {
+		t.Fatalf("expected queued task3 to fail immediately with APP_STOPPED on D2 stop, got %+v", rec3End)
+	}
+	if rec2End.Status != "succeeded" {
+		t.Fatalf("expected in-flight running task2 to finish succeeded during D2 stop drain, got %+v", rec2End)
 	}
 }

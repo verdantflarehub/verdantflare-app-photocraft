@@ -12,7 +12,14 @@ func newPhotoCraftControlServer() *operatorcontrol.Server {
 		spec.AppID = envID
 	}
 	srv := operatorcontrol.NewServer(spec)
-	srv.Runtime = operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID)
+	if rt := operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID); rt != nil {
+		srv.Runtime = rt
+		stopGate := &operatorcontrol.RuntimeStopGate{Runtime: rt}
+		srv.IsStopped = stopGate.IsStopped
+	}
+	if acl := operatorcontrol.NewAppProjectACLClientFromEnv(os.Getenv); acl != nil {
+		srv.ProjectACL = acl
+	}
 	srv.UpstreamMCPURL = os.Getenv("PHOTOCRAFT_ENGINE_MCP_URL")
 	srv.UpstreamMCPToken = os.Getenv("PHOTOCRAFT_INTERNAL_TOKEN")
 	return srv

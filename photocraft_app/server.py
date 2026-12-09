@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import queue
 import threading
@@ -34,6 +36,26 @@ from .project_client import LocalMockProjectClient, ProjectStorageClient
 from .registry import build_etcd_registration, build_tool_schemas, start_registrar_from_env
 from .sandbox import task_sandbox
 from .studio_project_client import StudioProjectClient
+
+
+def _build_preview_data_url(path: Path, max_dim: int = 480) -> str:
+    """Encode a bounded thumbnail data URL for Wujie Split Slider comparison."""
+    try:
+        with Image.open(path) as im:
+            rgb = im.convert("RGB")
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG", optimize=True)
+            raw = buf.getvalue()
+            mime = "image/png"
+            if len(raw) > 160 * 1024:
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=86, optimize=True)
+                raw = buf.getvalue()
+                mime = "image/jpeg"
+            return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+    except Exception:
+        return ""
 
 
 class PhotoCraftService:
@@ -319,6 +341,7 @@ class PhotoCraftService:
             make_ab_comparison(src_local, out_png, out_ab, crop_box=crop_box)
 
             provenance = {
+                "operation_id": op_id,
                 "source_project_id": ref.project_id,
                 "source_revision_id": pulled.revision_id,
                 "source_artifact_id": pulled.artifact_id,
@@ -327,6 +350,8 @@ class PhotoCraftService:
                 "reversibility_max_diff": restore_diff,
                 "psd_tools_parity": psd_parity,
             }
+            input_preview_url = _build_preview_data_url(src_local)
+            output_preview_url = _build_preview_data_url(out_png)
             committed = self.project_client.commit_outputs(
                 identity=identity,
                 project_id=ref.project_id,
@@ -342,6 +367,8 @@ class PhotoCraftService:
                 "layers": doc_info.get("layers", []),
                 "metrics": metrics,
                 "source_sha256_unchanged": sha256_file(src_local) == pulled.sha256,
+                "input_preview_url": input_preview_url,
+                "output_preview_url": output_preview_url,
             }
             return result, provenance
 
@@ -484,7 +511,13 @@ def create_app(
                             },
                         },
                     )
-                return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": res})
+                wrapped_res = {
+                    **res,
+                    "isError": False,
+                    "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                    "structuredContent": res,
+                }
+                return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": req_id, "result": wrapped_res})
             raise PhotoCraftError("METHOD_NOT_FOUND", f"Unsupported MCP method: {method}", 404)
         except PhotoCraftError as exc:
             return JSONResponse(status_code=exc.http_status, content={"jsonrpc": "2.0", "id": req_id, "error": exc.to_dict()})

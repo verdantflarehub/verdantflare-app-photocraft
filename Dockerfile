@@ -32,7 +32,10 @@ ENV PHOTOCRAFT_CLI_PATH=/usr/local/bin/photocraft-cli \
     PHOTOCRAFT_SANDBOX_ROOT=/tmp/photocraft-sandbox \
     PHOTOCRAFT_MODELS_ROOT=/models \
     PHOTOCRAFT_ASSETS_ROOT=/assets \
-    PHOTOCRAFT_DB_PATH=/data/photocraft/operations.db
+    PHOTOCRAFT_DB_PATH=/data/photocraft/operations.db \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    MPLCONFIGDIR=/tmp/matplotlib
 
 EXPOSE 8444
-CMD ["uvicorn", "photocraft_app.server:create_app", "--factory", "--host", "0.0.0.0", "--port", "8444"]
+CMD ["python", "-m", "photocraft_app.entrypoint"]

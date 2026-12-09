@@ -28,6 +28,7 @@ type TaskStore interface {
 	CreateOrReplay(ctx context.Context, build func(seq int64) TaskRecord, orgID, projectID, idemKey, paramsDigest string) (TaskRecord, bool, error)
 	Update(ctx context.Context, rec TaskRecord) error
 	List(ctx context.Context, orgID, projectID string) ([]TaskRecord, error)
+	ListActive(ctx context.Context) ([]TaskRecord, error)
 	Get(ctx context.Context, orgID, taskID string) (TaskRecord, bool, error)
 	Close()
 }
@@ -282,6 +283,28 @@ func (s *PostgresTaskStore) List(ctx context.Context, orgID, projectID string) (
 		q := fmt.Sprintf(`SELECT record_json FROM %s WHERE organization_id = $1 ORDER BY seq DESC LIMIT 200`, s.table)
 		rows, err = s.db.Query(ctx, q, orgID)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TaskRecord, 0)
+	for rows.Next() {
+		var raw []byte
+		if sErr := rows.Scan(&raw); sErr != nil {
+			return nil, sErr
+		}
+		var rec TaskRecord
+		if uErr := json.Unmarshal(raw, &rec); uErr != nil {
+			return nil, uErr
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresTaskStore) ListActive(ctx context.Context) ([]TaskRecord, error) {
+	q := fmt.Sprintf(`SELECT record_json FROM %s WHERE status IN ('queued', 'running') ORDER BY seq ASC LIMIT 200`, s.table)
+	rows, err := s.db.Query(ctx, q)
 	if err != nil {
 		return nil, err
 	}

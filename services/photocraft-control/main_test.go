@@ -18,7 +18,19 @@ func TestPhotoCraftControlEightToolsDashboardAndOnDemandJobMonitor(t *testing.T)
 	wDash := httptest.NewRecorder()
 	srv.ServeHTTP(wDash, httptest.NewRequest(http.MethodGet, "/", nil))
 	dash := wDash.Body.String()
-	for _, must := range []string{"任务列表", "引擎监控", "图像精修分屏对比", "<th>名称</th><th>状态</th><th>资源</th><th>运行时长</th>", "↻", "每页 10 条"} {
+	for _, must := range []string{
+		"任务列表",
+		"引擎监控",
+		"图像精修分屏对比",
+		`id="compare-stage"`,
+		`id="compareSlider"`,
+		`type="range" min="0" max="100" value="50"`,
+		`dashboardHost?.ready?.()`,
+		`props?.appSDK`,
+		"<th>名称</th><th>状态</th><th>资源</th><th>运行时长</th>",
+		"↻",
+		"每页 10 条",
+	} {
 		if !strings.Contains(dash, must) {
 			t.Fatalf("photocraft dashboard missing %q", must)
 		}

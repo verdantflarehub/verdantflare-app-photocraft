@@ -325,6 +325,8 @@ func RunMain(srv *Server) {
 	}
 	defer srv.Close()
 
+	srv.StartWorker(ctx)
+
 	reg, enabled, err := NewEtcdRegistrarFromEnv(srv.Spec, srv.EffectiveAppVersion(), os.Getenv)
 	if err != nil {
 		log.Printf("etcd registrar setup warning for %s: %v", srv.Spec.AppID, err)

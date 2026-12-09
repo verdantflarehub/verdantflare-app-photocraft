@@ -29,6 +29,17 @@
     .stack { display: flex; flex-direction: column; gap: 14px; }
     .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; }
     .compare-stage { margin-bottom: 14px; }
+    .split-viewport { position: relative; width: 100%; max-width: 760px; height: 340px; margin: 10px auto 8px; border-radius: 10px; overflow: hidden; background: #101714; border: 1px solid var(--line); user-select: none; }
+    .split-viewport img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+    .split-top { clip-path: inset(0 50% 0 0); }
+    .split-divider { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #ffffff; box-shadow: 0 0 8px rgba(0,0,0,0.55); pointer-events: none; }
+    .split-badge { position: absolute; top: 10px; padding: 3px 8px; border-radius: 6px; background: rgba(15,20,17,0.72); color: #fff; font-size: 11px; pointer-events: none; }
+    .split-badge.left { left: 10px; }
+    .split-badge.right { right: 10px; }
+    .split-controls { display: flex; align-items: center; gap: 10px; max-width: 760px; margin: 6px auto 0; }
+    .split-controls input[type="range"] { flex: 1; accent-color: var(--accent); cursor: ew-resize; }
+    .card.selectable { cursor: pointer; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+    .card.selectable.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(8,126,96,0.18); }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
     .right { text-align: right; }
@@ -80,16 +91,32 @@
         <button type="button" class="btn primary" onclick="submitNewTask()">立即提交</button>
       </div>
     </div>
-    <div class="panel compare-stage">
+    <div id="compare-stage" class="panel compare-stage">
       <div class="panel-head">
         <span>图像精修分屏对比</span>
         <div class="tabs">
-          <button type="button" class="tab active">分屏卷轴对比</button>
-          <button type="button" class="tab">精修前原图</button>
-          <button type="button" class="tab">分层合成结果</button>
+          <button type="button" class="tab active" id="cmpModeSplit" onclick="setCompareMode('split')">分屏卷轴对比</button>
+          <button type="button" class="tab" id="cmpModeBefore" onclick="setCompareMode('before')">精修前原图</button>
+          <button type="button" class="tab" id="cmpModeAfter" onclick="setCompareMode('after')">分层合成结果</button>
         </div>
       </div>
-      <div class="sub">选择已完成精修任务即可对比原底图、非破坏性图层效果与分层工程信息。</div>
+      <div id="compareEmpty" class="sub">选择已完成精修任务即可通过卷轴实时对比原底图与非破坏性图层合成效果。</div>
+      <div id="compareActive" hidden>
+        <div class="split-viewport" id="splitViewport">
+          <img id="compareAfterImg" alt="分层合成结果">
+          <img id="compareBeforeImg" class="split-top" alt="精修前原图">
+          <div id="splitDivider" class="split-divider"></div>
+          <span id="badgeBefore" class="split-badge left">原图 (Before)</span>
+          <span id="badgeAfter" class="split-badge right">精修后 (After)</span>
+        </div>
+        <div class="split-controls" id="splitControls">
+          <span class="sub">原图</span>
+          <input id="compareSlider" type="range" min="0" max="100" value="50" aria-label="前后图像对比滑块" oninput="updateSplitPosition(this.value)">
+          <span class="sub" id="comparePct">50%</span>
+          <span class="sub">精修后</span>
+        </div>
+        <div id="compareMeta" class="sub" style="margin-top:6px;text-align:center"></div>
+      </div>
     </div>
     <div id="taskGrid" class="grid"></div>
   </section>
@@ -137,14 +164,35 @@
     </div>
   </section>
   <script>
-    let allTasks = [], allEvents = [], eventPage = 1;
+    let allTasks = [], allEvents = [], eventPage = 1, selectedTaskId = '', compareMode = 'split', hostReadySent = false;
+    function notifyHostReady() {
+      if (hostReadySent) return;
+      try {
+        window.$wujie?.props?.dashboardHost?.ready?.();
+        hostReadySent = true;
+      } catch (_) {}
+    }
+    notifyHostReady();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', notifyHostReady, { once: true });
+    }
+    function resolveAppSDK() {
+      return window.AppSDK || window.__VF_APP_SDK__ || window.$wujie?.props?.appSDK || window.$wujie?.props?.sdk || null;
+    }
     async function apiCall(method, path, bodyObj) {
-      const sdk = window.AppSDK || window.__VF_APP_SDK__ || (window.$wujie && window.$wujie.props && window.$wujie.props.sdk);
+      const sdk = resolveAppSDK();
       if (sdk && typeof sdk.app?.request === 'function') {
         const req = { method, path };
         if (bodyObj !== undefined) req.body = bodyObj;
-        const res = await sdk.app.request(req);
-        return { ok: true, data: res && res.data !== undefined ? res.data : res };
+        try {
+          const res = await sdk.app.request(req);
+          const status = (res && typeof res.status === 'number') ? res.status : 200;
+          const data = res && res.data !== undefined ? res.data : res;
+          return { ok: status >= 200 && status < 300, status, data };
+        } catch (err) {
+          const status = (err && typeof err.status === 'number') ? err.status : 500;
+          return { ok: false, status, data: (err && err.data) || { message: String(err) } };
+        }
       }
       const opts = { method, headers: {} };
       if (bodyObj !== undefined) {
@@ -154,6 +202,67 @@
       const r = await fetch(path, opts);
       const data = await r.json().catch(() => ({}));
       return { ok: r.ok, status: r.status, data };
+    }
+    function updateSplitPosition(val) {
+      const pct = Math.max(0, Math.min(100, Number(val) || 0));
+      const beforeImg = document.getElementById('compareBeforeImg');
+      const divider = document.getElementById('splitDivider');
+      const label = document.getElementById('comparePct');
+      if (beforeImg) beforeImg.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+      if (divider) divider.style.left = `${pct}%`;
+      if (label) label.textContent = `${pct}%`;
+    }
+    function setCompareMode(mode) {
+      compareMode = mode;
+      document.getElementById('cmpModeSplit').classList.toggle('active', mode === 'split');
+      document.getElementById('cmpModeBefore').classList.toggle('active', mode === 'before');
+      document.getElementById('cmpModeAfter').classList.toggle('active', mode === 'after');
+      const beforeImg = document.getElementById('compareBeforeImg');
+      const afterImg = document.getElementById('compareAfterImg');
+      const divider = document.getElementById('splitDivider');
+      const controls = document.getElementById('splitControls');
+      if (mode === 'before') {
+        beforeImg.hidden = false;
+        beforeImg.style.clipPath = 'inset(0 0% 0 0)';
+        afterImg.hidden = true;
+        divider.hidden = true;
+        controls.hidden = true;
+      } else if (mode === 'after') {
+        beforeImg.hidden = true;
+        afterImg.hidden = false;
+        divider.hidden = true;
+        controls.hidden = true;
+      } else {
+        beforeImg.hidden = false;
+        afterImg.hidden = false;
+        divider.hidden = false;
+        controls.hidden = false;
+        updateSplitPosition(document.getElementById('compareSlider').value);
+      }
+    }
+    async function selectTaskForCompare(taskId) {
+      selectedTaskId = taskId;
+      renderTaskItems();
+      const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
+      if (!r.ok || !r.data) return;
+      const t = r.data;
+      const res = t.result || {};
+      const inUrl = t.inputPreviewUrl || res.input_preview_url || res.inputPreviewUrl || '';
+      const outUrl = t.outputPreviewUrl || res.output_preview_url || res.outputPreviewUrl || '';
+      if (!inUrl && !outUrl) {
+        document.getElementById('compareActive').hidden = true;
+        document.getElementById('compareEmpty').hidden = false;
+        document.getElementById('compareEmpty').textContent = `任务 ${t.taskId} (${t.status}) 暂无可预览图像。`;
+        return;
+      }
+      document.getElementById('compareEmpty').hidden = true;
+      document.getElementById('compareActive').hidden = false;
+      document.getElementById('compareBeforeImg').src = inUrl || outUrl;
+      document.getElementById('compareAfterImg').src = outUrl || inUrl;
+      const rev = res.new_revision_id ? ` · 新修订 ${res.new_revision_id}` : '';
+      document.getElementById('compareMeta').textContent = `任务 ${t.taskId} · 状态 ${t.status}${rev}`;
+      document.getElementById('compareSlider').value = '50';
+      setCompareMode(compareMode);
     }
     function switchTab(tab) {
       document.getElementById('viewTasks').hidden = tab !== 'tasks';
@@ -190,14 +299,22 @@
         return true;
       });
       document.getElementById('taskGrid').innerHTML = items.map(t =>
-        `<article class="card"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div><div class="sub">${t.createdAt}</div></article>`
+        `<article class="card selectable${selectedTaskId === t.taskId ? ' selected' : ''}" data-task-id="${t.taskId}" onclick="selectTaskForCompare('${t.taskId}')"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div><div class="sub">${t.createdAt}</div></article>`
       ).join('') || '<div class="sub">暂无任务记录</div>';
     }
     async function loadTasks() {
-      const r = await apiCall('GET', '/api/v1/tasks');
-      if (!r.ok) return;
-      allTasks = (r.data && r.data.items) || [];
-      renderTaskItems();
+      try {
+        const r = await apiCall('GET', '/api/v1/tasks');
+        if (!r.ok) return;
+        allTasks = (r.data && r.data.items) || [];
+        renderTaskItems();
+        if (!selectedTaskId) {
+          const doneTask = allTasks.find(t => t.status === 'succeeded' || t.status === 'completed');
+          if (doneTask) selectTaskForCompare(doneTask.taskId);
+        }
+      } finally {
+        notifyHostReady();
+      }
     }
     function renderEvents() {
       const capped = allEvents.slice(0, 50);
@@ -214,14 +331,14 @@
     async function loadEngine() {
       const [jb, ev] = await Promise.all([apiCall('GET', '/api/v1/engine/jobs'), apiCall('GET', '/api/v1/engine/events')]);
       const jobs = (jb.ok && jb.data && jb.data.items) || [];
-      const active = jobs.filter(j => j.state === 'running' || j.active > 0).length;
+      const active = jobs.filter(j => j.state === 'running' || j.status === 'active' || j.active > 0).length;
       document.getElementById('sumReplicas').textContent = `${active} / 1`;
       if (jobs.length > 0) {
         document.getElementById('workloadBody').innerHTML = jobs.map(j => `<tr>
           <td>${j.name}</td>
-          <td>${j.state || '已完成'}</td>
+          <td>${j.state || j.status || '已完成'}</td>
           <td>CPU 2 核 · 内存 4 GiB · GPU 0 卡</td>
-          <td>${j.duration || '-'}</td>
+          <td>${j.duration || (j.durationMs ? j.durationMs + ' ms' : '-')}</td>
           <td class="right"><button class="icon-btn danger" title="删除作业" onclick="deleteJob('${j.name}')">🗑</button></td>
         </tr>`).join('');
       } else {

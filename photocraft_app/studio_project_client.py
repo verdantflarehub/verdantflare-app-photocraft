@@ -234,18 +234,37 @@ class StudioProjectClient:
                 )
 
             # Step 4: Commit new revision via app-project /internal/v1/project/commit
-            commit_uuid = commit_id if _is_uuid7(commit_id) else _uuid7_str()
-            commit_body = {
-                "project_id": project_id,
-                "expected_revision_id": expected_revision_id,
-                "commit_id": commit_uuid,
-                "changes": {"upsert_files": upsert_files},
-            }
-            commit_resp = client.post(
-                f"{self.project_url}/internal/v1/project/commit",
-                headers={**proj_headers, "Content-Type": "application/json", "Accept": "application/json"},
-                json=commit_body,
-            )
+            # Retry CAS head revision up to 3 times when concurrent queued tasks append disjoint photocraft/<op_tag>/* outputs.
+            target_rev = expected_revision_id
+            commit_resp = None
+            for attempt in range(3):
+                commit_uuid = commit_id if (_is_uuid7(commit_id) and attempt == 0) else _uuid7_str()
+                commit_body = {
+                    "project_id": project_id,
+                    "expected_revision_id": target_rev,
+                    "commit_id": commit_uuid,
+                    "changes": {"upsert_files": upsert_files},
+                }
+                commit_resp = client.post(
+                    f"{self.project_url}/internal/v1/project/commit",
+                    headers={**proj_headers, "Content-Type": "application/json", "Accept": "application/json"},
+                    json=commit_body,
+                )
+                if commit_resp.status_code != 409 or attempt == 2:
+                    break
+                head_resp = client.post(
+                    f"{self.project_url}/internal/v1/project/open",
+                    headers={**proj_headers, "Content-Type": "application/json", "Accept-Encoding": "identity"},
+                    json={"project_id": project_id},
+                )
+                if head_resp.status_code != 200:
+                    break
+                latest_rev = str(head_resp.json().get("revision_id") or "").strip()
+                if not latest_rev or latest_rev == target_rev:
+                    break
+                target_rev = latest_rev
+
+            assert commit_resp is not None
             if commit_resp.status_code in (401, 403):
                 raise PhotoCraftError("PERMISSION_DENIED", "Project write permission denied", 403)
             if commit_resp.status_code == 409:
