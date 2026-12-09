@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{TITLE}}</title>
+  <style>
+    :root {
+      --bg: #eef2ef; --panel: #ffffff; --subtle: #f4f7f4; --line: rgba(21,35,30,0.12);
+      --ink: #18241f; --muted: #647069; --accent: #087e60; --danger: #c95743;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--ink); font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; padding: 20px; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .title { font-size: 18px; font-weight: 700; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+    .tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--subtle); border: 1px solid var(--line); border-radius: 9px; }
+    .tab { border: 0; background: none; padding: 6px 14px; border-radius: 7px; font-weight: 600; cursor: pointer; }
+    .tab.active { background: var(--accent); color: #fff; }
+    .banner { padding: 10px 14px; border-radius: 10px; background: rgba(181,118,36,0.14); border: 1px solid rgba(181,118,36,0.42); margin-bottom: 14px; display: none; }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+    .input, .select, .btn { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font: inherit; }
+    .btn { cursor: pointer; }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .icon-btn { width: 30px; height: 30px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; display: inline-grid; place-items: center; }
+    .icon-btn.danger { color: var(--danger); }
+    .strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+    .stack { display: flex; flex-direction: column; gap: 14px; }
+    .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; }
+    .compare-stage { margin-bottom: 14px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
+    .right { text-align: right; }
+    .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12px; }
+    .log-box { background: #0f1411; color: #dbe5de; padding: 12px; border-radius: 8px; max-height: 300px; overflow: auto; white-space: pre-wrap; font-size: 11.5px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div>
+      <h1 class="title">{{TITLE}}</h1>
+      <p class="sub">{{SUBTITLE}}</p>
+    </div>
+    <div class="tabs" role="tablist" aria-label="视图切换">
+      <button type="button" class="tab active" id="tabTasks" onclick="switchTab('tasks')">任务列表</button>
+      <button type="button" class="tab" id="tabEngine" onclick="switchTab('engine')">引擎监控</button>
+    </div>
+  </header>
+  <div id="stopBanner" class="banner" role="alert">当前应用已停止，暂停受理新任务。</div>
+
+  <section id="viewTasks">
+    <div class="toolbar">
+      <input id="qInput" class="input" type="search" placeholder="搜索精修任务号" oninput="renderTaskItems()">
+      <select id="srcFilter" class="select" onchange="renderTaskItems()">
+        <option value="all">全部来源</option>
+        <option value="ui">UI 试跑</option>
+        <option value="mcp">MCP 调用</option>
+      </select>
+      <button type="button" class="btn" onclick="loadTasks()">刷新</button>
+      <button type="button" class="btn primary" onclick="toggleNewTask()">+ 新建任务</button>
+    </div>
+    <div id="newTaskPanel" class="panel compare-stage" hidden>
+      <div class="panel-head">
+        <span>新建非破坏性精修任务</span>
+        <button type="button" class="btn" onclick="toggleNewTask()">收起</button>
+      </div>
+      <div class="toolbar">
+        <input id="srcArtifactInput" class="input" type="text" placeholder="输入源素材编号">
+        <select id="opSelect" class="select">
+          <option value="portrait_retouch">人像肤色与毛孔精修</option>
+          <option value="color_grade">精准调色与电影定调</option>
+          <option value="apply_sfx_makeup">写实特效伤妆叠层</option>
+          <option value="add_atmosphere">深度分层体积烟雾</option>
+          <option value="composite_patch">局部无痕贴回</option>
+          <option value="export_review">导出分层对照图</option>
+        </select>
+        <button type="button" class="btn primary" onclick="submitNewTask()">立即提交</button>
+      </div>
+    </div>
+    <div class="panel compare-stage">
+      <div class="panel-head">
+        <span>图像精修分屏对比</span>
+        <div class="tabs">
+          <button type="button" class="tab active">分屏卷轴对比</button>
+          <button type="button" class="tab">精修前原图</button>
+          <button type="button" class="tab">分层合成结果</button>
+        </div>
+      </div>
+      <div class="sub">选择已完成精修任务即可对比原底图、非破坏性图层效果与分层工程信息。</div>
+    </div>
+    <div id="taskGrid" class="grid"></div>
+  </section>
+
+  <section id="viewEngine" hidden>
+    <div class="strip">
+      <div class="card"><div>按需作业槽位</div><strong id="sumReplicas">0 / 1</strong><div class="sub">控制面 1/1 · 常驻在线</div></div>
+      <div class="card"><div>计算模式</div><strong id="sumLease">纯 CPU (0 GPU)</strong><div class="sub">不占用显存账本</div></div>
+      <div class="card"><div>作业回收</div><strong id="sumIdle">按任务起停</strong><div class="sub">完成后自动释放容器</div></div>
+    </div>
+    <div class="stack">
+      <div class="panel">
+        <div class="panel-head">
+          <span>工作负载</span>
+          <button type="button" class="icon-btn" title="刷新" aria-label="刷新" onclick="loadEngine()">↻</button>
+        </div>
+        <table>
+          <thead>
+            <tr><th>名称</th><th>状态</th><th>资源</th><th>运行时长</th><th class="right">操作</th></tr>
+          </thead>
+          <tbody id="workloadBody"></tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>最近事件</span><span id="eventTotal" class="sub">0 / 50</span></div>
+        <div id="eventRows"></div>
+        <div class="pager">
+          <span id="eventPageInfo">第 1 / 1 页 · 每页 10 条</span>
+          <div>
+            <button type="button" class="btn" onclick="stepEvents(-1)">上一页</button>
+            <button type="button" class="btn" onclick="stepEvents(1)">下一页</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <span>日志</span>
+          <select id="logContainer" class="select" onchange="loadLogs()">
+            <option value="control">{{APP_ID}}-control</option>
+            <option value="app">{{APP_ID}}-mcp-server</option>
+          </select>
+        </div>
+        <pre id="logBox" class="log-box">暂无日志</pre>
+      </div>
+    </div>
+  </section>
+  <script>
+    let allTasks = [], allEvents = [], eventPage = 1;
+    async function apiCall(method, path, bodyObj) {
+      const sdk = window.AppSDK || window.__VF_APP_SDK__ || (window.$wujie && window.$wujie.props && window.$wujie.props.sdk);
+      if (sdk && typeof sdk.app?.request === 'function') {
+        const req = { method, path };
+        if (bodyObj !== undefined) req.body = bodyObj;
+        const res = await sdk.app.request(req);
+        return { ok: true, data: res && res.data !== undefined ? res.data : res };
+      }
+      const opts = { method, headers: {} };
+      if (bodyObj !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const r = await fetch(path, opts);
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, status: r.status, data };
+    }
+    function switchTab(tab) {
+      document.getElementById('viewTasks').hidden = tab !== 'tasks';
+      document.getElementById('viewEngine').hidden = tab !== 'engine';
+      document.getElementById('tabTasks').classList.toggle('active', tab === 'tasks');
+      document.getElementById('tabEngine').classList.toggle('active', tab === 'engine');
+      if (tab === 'engine') loadEngine(); else loadTasks();
+    }
+    function toggleNewTask() {
+      const el = document.getElementById('newTaskPanel');
+      el.hidden = !el.hidden;
+    }
+    async function submitNewTask() {
+      const val = document.getElementById('srcArtifactInput').value.trim();
+      const op = document.getElementById('opSelect').value;
+      if (!val) return;
+      const r = await apiCall('POST', '/api/v1/tasks', {
+        params: { input_artifact: val, operation: op, output_format: 'psd' }
+      });
+      if (r.status === 409 && r.data && r.data.code === 'APP_STOPPED') {
+        document.getElementById('stopBanner').style.display = 'block';
+        return;
+      }
+      document.getElementById('srcArtifactInput').value = '';
+      document.getElementById('newTaskPanel').hidden = true;
+      loadTasks();
+    }
+    function renderTaskItems() {
+      const q = (document.getElementById('qInput').value || '').trim().toLowerCase();
+      const src = document.getElementById('srcFilter').value;
+      const items = allTasks.filter(t => {
+        if (src !== 'all' && t.source !== src) return false;
+        if (q && !String(t.taskId || '').toLowerCase().includes(q)) return false;
+        return true;
+      });
+      document.getElementById('taskGrid').innerHTML = items.map(t =>
+        `<article class="card"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div><div class="sub">${t.createdAt}</div></article>`
+      ).join('') || '<div class="sub">暂无任务记录</div>';
+    }
+    async function loadTasks() {
+      const r = await apiCall('GET', '/api/v1/tasks');
+      if (!r.ok) return;
+      allTasks = (r.data && r.data.items) || [];
+      renderTaskItems();
+    }
+    function renderEvents() {
+      const capped = allEvents.slice(0, 50);
+      const pages = Math.max(1, Math.ceil(capped.length / 10));
+      eventPage = Math.min(Math.max(1, eventPage), pages);
+      document.getElementById('eventTotal').textContent = `${capped.length} / 50`;
+      document.getElementById('eventPageInfo').textContent = `第 ${eventPage} / ${pages} 页 · 每页 10 条`;
+      const slice = capped.slice((eventPage - 1) * 10, eventPage * 10);
+      document.getElementById('eventRows').innerHTML = slice.map(e =>
+        `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><strong>${e.reason || 'Event'}</strong> · ${e.message || ''}</div>`
+      ).join('') || '<div class="sub">暂无事件记录</div>';
+    }
+    function stepEvents(delta) { eventPage += delta; renderEvents(); }
+    async function loadEngine() {
+      const [jb, ev] = await Promise.all([apiCall('GET', '/api/v1/engine/jobs'), apiCall('GET', '/api/v1/engine/events')]);
+      const jobs = (jb.ok && jb.data && jb.data.items) || [];
+      const active = jobs.filter(j => j.state === 'running' || j.active > 0).length;
+      document.getElementById('sumReplicas').textContent = `${active} / 1`;
+      if (jobs.length > 0) {
+        document.getElementById('workloadBody').innerHTML = jobs.map(j => `<tr>
+          <td>${j.name}</td>
+          <td>${j.state || '已完成'}</td>
+          <td>CPU 2 核 · 内存 4 GiB · GPU 0 卡</td>
+          <td>${j.duration || '-'}</td>
+          <td class="right"><button class="icon-btn danger" title="删除作业" onclick="deleteJob('${j.name}')">🗑</button></td>
+        </tr>`).join('');
+      } else {
+        document.getElementById('workloadBody').innerHTML = `<tr>
+          <td>photocraft-retouch</td>
+          <td>空闲 (按任务起停)</td>
+          <td>CPU 2 核 · 内存 4 GiB · GPU 0 卡</td>
+          <td>-</td>
+          <td class="right"><button class="icon-btn" title="启动模板作业" onclick="startTemplateJob()">▶</button></td>
+        </tr>`;
+      }
+      if (ev.ok && ev.data) { allEvents = ev.data.items || []; renderEvents(); }
+      loadLogs();
+    }
+    async function startTemplateJob() {
+      await apiCall('POST', '/api/v1/engine/jobs', {
+        template: 'retouch',
+        params: { project_id: 'warmup', input_artifact: 'art_probe', operation: 'export_review', output_format: 'png' }
+      });
+      loadEngine();
+    }
+    async function deleteJob(name) {
+      await apiCall('DELETE', '/api/v1/engine/jobs/' + encodeURIComponent(name));
+      loadEngine();
+    }
+    async function loadLogs() {
+      const c = document.getElementById('logContainer').value;
+      const r = await apiCall('GET', '/api/v1/engine/logs/' + encodeURIComponent(c));
+      if (r.ok && r.data) { document.getElementById('logBox').textContent = r.data.logs || '暂无日志'; }
+    }
+    loadTasks();
+  </script>
+</body>
+</html>
