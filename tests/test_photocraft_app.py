@@ -465,6 +465,65 @@ class PhotoCraftAppTests(unittest.TestCase):
             self.assertTrue(ok_resp.json()["result"]["isError"])
             self.assertEqual(ok_resp.json()["result"]["error"]["code"], "OPERATION_NOT_FOUND")
 
+    def test_11_listen_host_priority_safe_default_and_etcd_disabled(self) -> None:
+        from unittest.mock import patch
+        from photocraft_app import entrypoint
+        from photocraft_app.registry import start_registrar_from_env
+
+        # 1. Default without env vars binds safely to 127.0.0.1 and keeps etcd disabled
+        with patch.dict(os.environ, {}, clear=True):
+            cfg_default = AppConfig.from_env()
+            self.assertEqual(cfg_default.host, "127.0.0.1")
+            self.assertEqual(cfg_default.port, 8444)
+            self.assertFalse(cfg_default.etcd_enable)
+            self.assertIsNone(start_registrar_from_env(cfg_default))
+
+        # 2. PHOTOCRAFT_LISTEN_HOST takes priority over PHOTOCRAFT_HOST
+        with patch.dict(
+            os.environ,
+            {
+                "PHOTOCRAFT_LISTEN_HOST": "127.0.0.1",
+                "PHOTOCRAFT_HOST": "0.0.0.0",
+                "PHOTOCRAFT_ETCD_ENABLE": "false",
+            },
+            clear=True,
+        ):
+            cfg_pri = AppConfig.from_env()
+            self.assertEqual(cfg_pri.host, "127.0.0.1")
+            self.assertFalse(cfg_pri.etcd_enable)
+            self.assertIsNone(start_registrar_from_env(cfg_pri))
+
+            app_loopback = create_app(config=cfg_pri, project_client=self.project_client, valid_tokens={"tok-loop"})
+            with TestClient(app_loopback) as client:
+                self.assertIsNone(app_loopback.state.registrar)
+                hz = client.get("/healthz")
+                self.assertEqual(hz.status_code, 200)
+                self.assertEqual(hz.json()["status"], "ok")
+
+            with patch("uvicorn.run") as mock_run:
+                rc = entrypoint.main()
+                self.assertEqual(rc, 0)
+                mock_run.assert_called_once_with(
+                    "photocraft_app.server:create_app",
+                    factory=True,
+                    host="127.0.0.1",
+                    port=8444,
+                )
+
+        # 3. Unset/blank PHOTOCRAFT_LISTEN_HOST falls back to PHOTOCRAFT_HOST
+        with patch.dict(
+            os.environ,
+            {
+                "PHOTOCRAFT_LISTEN_HOST": "   ",
+                "PHOTOCRAFT_HOST": "127.0.0.1",
+                "PHOTOCRAFT_ETCD_ENABLE": "false",
+            },
+            clear=True,
+        ):
+            cfg_fb = AppConfig.from_env()
+            self.assertEqual(cfg_fb.host, "127.0.0.1")
+            self.assertFalse(cfg_fb.etcd_enable)
+
 
 if __name__ == "__main__":
     unittest.main()

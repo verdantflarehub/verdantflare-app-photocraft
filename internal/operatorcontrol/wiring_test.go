@@ -633,3 +633,54 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 		t.Fatalf("expected in-flight running task2 to finish succeeded during D2 stop drain, got %+v", rec2End)
 	}
 }
+
+func TestPhotoCraftSinglePodRetouchTemplateDigestAndLoopbackInspect(t *testing.T) {
+	retouchPath := filepath.Join("..", "..", "..", "verdantflare-market", "charts", "photocraft", "operator", "job-templates", "retouch.json")
+	raw, err := os.ReadFile(retouchPath)
+	if err != nil {
+		t.Fatalf("read retouch.json: %v", err)
+	}
+	var manifest JobTemplateManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("unmarshal retouch.json: %v", err)
+	}
+	if manifest.TTLSecondsAfterFinished != 300 {
+		t.Fatalf("expected ttlSecondsAfterFinished=300, got %d", manifest.TTLSecondsAfterFinished)
+	}
+	gotDigest, err := ComputeJobTemplateDigest(raw)
+	if err != nil {
+		t.Fatalf("ComputeJobTemplateDigest: %v", err)
+	}
+	wantDefault := DefaultRetouchTemplateDigest("")
+	wantExplicit := DefaultRetouchTemplateDigest(manifest.Image)
+	if gotDigest != wantDefault || gotDigest != wantExplicit {
+		t.Fatalf("retouch.json digest mismatch: file=%s default=%s explicit=%s", gotDigest, wantDefault, wantExplicit)
+	}
+
+	// Verify 127.0.0.1 loopback MCP forwarding for synchronous photocraft.document.inspect
+	loopbackEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" || r.Header.Get("Authorization") != "Bearer loop-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"ins-1","result":{"structuredContent":{"project_id":"prj-1","source_revision_id":"rev-1","layers":[{"name":"Background"},{"name":"SkinLowFreqEven"}]},"isError":false}}`))
+	}))
+	defer loopbackEngine.Close()
+	if !strings.HasPrefix(loopbackEngine.URL, "http://127.0.0.1:") {
+		t.Fatalf("expected 127.0.0.1 loopback test server, got %s", loopbackEngine.URL)
+	}
+
+	srv := NewServer(PhotoCraftSpec())
+	srv.UpstreamMCPURL = loopbackEngine.URL + "/mcp"
+	srv.UpstreamMCPToken = "loop-tok"
+
+	inspectBody := `{"jsonrpc":"2.0","id":"ins-1","method":"tools/call","params":{"name":"photocraft.document.inspect","arguments":{"project_id":"prj-1","source_revision_id":"rev-1"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(inspectBody))
+	req.Header.Set("X-User-Id", "u1")
+	req.Header.Set("X-Organization-Id", "org-1")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "SkinLowFreqEven") {
+		t.Fatalf("loopback document.inspect failed: %d %s", w.Code, w.Body.String())
+	}
+}

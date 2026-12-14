@@ -27,11 +27,21 @@ PUBLIC_ASYNC_TOOLS = (
 PUBLIC_TOOLS = PUBLIC_SYNC_TOOLS + PUBLIC_ASYNC_TOOLS
 
 
+def _resolve_listen_host() -> str:
+    listen_host = os.getenv("PHOTOCRAFT_LISTEN_HOST", "").strip()
+    if listen_host:
+        return listen_host
+    legacy_host = os.getenv("PHOTOCRAFT_HOST", "").strip()
+    if legacy_host:
+        return legacy_host
+    return "127.0.0.1"
+
+
 @dataclass(frozen=True)
 class AppConfig:
     service_name: str = "photocraft-mcp-server"
     app_id: str = "photocraft"
-    app_version: str = "0.1.17"
+    app_version: str = "0.1.18"
     storage_mode: str = "mock"
     internal_token: str = ""
     project_service_token: str = ""
@@ -40,7 +50,7 @@ class AppConfig:
     etcd_username: str = ""
     etcd_password: str = ""
     installation_id: str = ""
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8444
     photocraft_cli: str = "photocraft-cli"
     sandbox_root: Path = Path("/tmp/photocraft-sandbox")
@@ -64,7 +74,7 @@ class AppConfig:
         return cls(
             service_name=os.getenv("PHOTOCRAFT_SERVICE_NAME", "photocraft-mcp-server"),
             app_id=os.getenv("PHOTOCRAFT_APP_ID", "photocraft"),
-            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.17"),
+            app_version=os.getenv("PHOTOCRAFT_APP_VERSION", "0.1.18"),
             storage_mode=os.getenv("PHOTOCRAFT_STORAGE_MODE", "mock").strip().lower(),
             internal_token=os.getenv("PHOTOCRAFT_INTERNAL_TOKEN", ""),
             project_service_token=os.getenv("PHOTOCRAFT_PROJECT_SERVICE_TOKEN", ""),
@@ -73,7 +83,7 @@ class AppConfig:
             etcd_username=os.getenv("ETCD_USERNAME", ""),
             etcd_password=os.getenv("ETCD_PASSWORD", ""),
             installation_id=os.getenv("PHOTOCRAFT_INSTALLATION_ID", ""),
-            host=os.getenv("PHOTOCRAFT_HOST", "0.0.0.0"),
+            host=_resolve_listen_host(),
             port=int(os.getenv("PHOTOCRAFT_PORT", "8444")),
             photocraft_cli=os.getenv("PHOTOCRAFT_CLI_PATH", "photocraft-cli"),
             sandbox_root=Path(os.getenv("PHOTOCRAFT_SANDBOX_ROOT", "/tmp/photocraft-sandbox")),

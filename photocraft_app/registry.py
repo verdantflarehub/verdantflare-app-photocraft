@@ -245,13 +245,16 @@ class EtcdRegistrar:
 
 
 def start_registrar_from_env(config: AppConfig) -> EtcdRegistrar | None:
-    if os.getenv("PHOTOCRAFT_ETCD_ENABLE", "false").lower() != "true":
+    if not config.etcd_enable:
+        return None
+    env_raw = os.getenv("PHOTOCRAFT_ETCD_ENABLE")
+    if env_raw is not None and env_raw.strip().lower() != "true":
         return None
     reg = EtcdRegistrar(
         config=config,
-        username=os.getenv("ETCD_USERNAME", ""),
-        password=os.getenv("ETCD_PASSWORD", ""),
-        installation_id=os.getenv("PHOTOCRAFT_INSTALLATION_ID", ""),
+        username=config.etcd_username or os.getenv("ETCD_USERNAME", ""),
+        password=config.etcd_password or os.getenv("ETCD_PASSWORD", ""),
+        installation_id=config.installation_id or os.getenv("PHOTOCRAFT_INSTALLATION_ID", ""),
     )
     reg.start()
     return reg
