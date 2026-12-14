@@ -1,35 +1,75 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{TITLE}}</title>
+  <script>
+    (function () {
+      try {
+        var sdk = window.$wujie && window.$wujie.props && (window.$wujie.props.appSDK || window.$wujie.props.sdk);
+        var th = sdk && sdk.theme && typeof sdk.theme.get === 'function' ? sdk.theme.get() : '';
+        if (!th) th = new URLSearchParams(location.search).get('theme') || 'light';
+        document.documentElement.dataset.theme = th === 'dark' ? 'dark' : 'light';
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
-      --bg: #eef2ef; --panel: #ffffff; --subtle: #f4f7f4; --line: rgba(21,35,30,0.12);
-      --ink: #18241f; --muted: #647069; --accent: #087e60; --danger: #c95743;
+      --bg: #eef2ef; --panel: #ffffff; --panel-hover: #f7faf8; --subtle: #f4f7f4;
+      --line: rgba(21,35,30,0.12); --line-strong: rgba(21,35,30,0.22);
+      --ink: #18241f; --muted: #647069; --accent: #087e60; --accent-soft: rgba(8,126,96,0.11);
+      --danger: #c95743; --danger-soft: rgba(201,87,67,0.11);
+      --amber-soft: rgba(181,128,50,0.13);
+      --thumb-bg: linear-gradient(135deg, #e3e9e4 0%, #d5ded8 100%);
+      --stage-bg: #101714;
+      --shadow-card: 0 1px 3px rgba(21,35,30,0.05), 0 8px 20px -10px rgba(21,35,30,0.08);
+      --shadow-hover: 0 4px 14px -2px rgba(21,35,30,0.10), 0 14px 28px -12px rgba(8,126,96,0.16);
+      --shimmer: linear-gradient(105deg, rgba(21,35,30,0.04) 20%, rgba(8,126,96,0.13) 48%, rgba(21,35,30,0.04) 76%);
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #111310; --panel: #1a1d19; --panel-hover: #212520; --subtle: #20241f;
+      --line: rgba(236,241,234,0.10); --line-strong: rgba(236,241,234,0.20);
+      --ink: #f1f3ee; --muted: #9aa099; --accent: #75c7ab; --accent-soft: rgba(117,199,171,0.15);
+      --danger: #ff8068; --danger-soft: rgba(255,128,104,0.15);
+      --amber-soft: rgba(230,178,104,0.16);
+      --thumb-bg: linear-gradient(135deg, #19211b 0%, #101512 100%);
+      --stage-bg: #0c0f0d;
+      --shadow-card: 0 4px 12px rgba(0,0,0,0.28);
+      --shadow-hover: 0 8px 22px rgba(0,0,0,0.44);
+      --shimmer: linear-gradient(105deg, rgba(236,241,234,0.04) 20%, rgba(117,199,171,0.15) 48%, rgba(236,241,234,0.04) 76%);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: var(--bg); color: var(--ink); font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; padding: 20px; }
-    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    [hidden] { display: none !important; }
+    body { background: var(--bg); color: var(--ink); font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; padding: 20px 22px 28px; }
+    button, input, select { font: inherit; color: inherit; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
     .title { font-size: 18px; font-weight: 700; }
     .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
     .tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--subtle); border: 1px solid var(--line); border-radius: 9px; }
-    .tab { border: 0; background: none; padding: 6px 14px; border-radius: 7px; font-weight: 600; cursor: pointer; }
+    .tab { border: 0; background: none; padding: 6px 14px; border-radius: 7px; font-weight: 600; cursor: pointer; color: var(--muted); }
     .tab.active { background: var(--accent); color: #fff; }
-    .banner { padding: 10px 14px; border-radius: 10px; background: rgba(181,118,36,0.14); border: 1px solid rgba(181,118,36,0.42); margin-bottom: 14px; display: none; }
-    .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
-    .input, .select, .btn { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font: inherit; }
-    .btn { cursor: pointer; }
-    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    html[data-theme="dark"] .tab.active { color: #0d1410; }
+    .banner { padding: 10px 14px; border-radius: 10px; background: var(--amber-soft); border: 1px solid rgba(181,118,36,0.42); margin-bottom: 14px; display: none; }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+    .toolbar-spacer { flex: 1; min-width: 8px; }
+    .summary-stat { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .input, .select, .btn { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); }
+    .btn { cursor: pointer; font-weight: 500; }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+    html[data-theme="dark"] .btn.primary { color: #0d1410; }
+    .chip-group { display: inline-flex; gap: 4px; padding: 2px; background: var(--subtle); border: 1px solid var(--line); border-radius: 8px; }
+    .chip { border: 0; background: none; height: 26px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; }
+    .chip.active { background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
     .icon-btn { width: 30px; height: 30px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; display: inline-grid; place-items: center; }
     .icon-btn.danger { color: var(--danger); }
     .strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
-    .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+    .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; box-shadow: var(--shadow-card); }
     .stack { display: flex; flex-direction: column; gap: 14px; }
-    .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; }
-    .compare-stage { margin-bottom: 14px; }
-    .split-viewport { position: relative; width: 100%; max-width: 760px; height: 340px; margin: 10px auto 8px; border-radius: 10px; overflow: hidden; background: #101714; border: 1px solid var(--line); user-select: none; }
+    .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
+    .compare-stage { margin-bottom: 16px; }
+    .split-viewport { position: relative; width: 100%; max-width: 760px; height: 340px; margin: 10px auto 8px; border-radius: 10px; overflow: hidden; background: var(--stage-bg); border: 1px solid var(--line); user-select: none; }
     .split-viewport img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
     .split-top { clip-path: inset(0 50% 0 0); }
     .split-divider { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #ffffff; box-shadow: 0 0 8px rgba(0,0,0,0.55); pointer-events: none; }
@@ -38,15 +78,35 @@
     .split-badge.right { right: 10px; }
     .split-controls { display: flex; align-items: center; gap: 10px; max-width: 760px; margin: 6px auto 0; }
     .split-controls input[type="range"] { flex: 1; accent-color: var(--accent); cursor: ew-resize; }
-    .card.selectable { cursor: pointer; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
-    .card.selectable.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(8,126,96,0.18); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(248px, 1fr)); gap: 14px; }
+    .gallery-card {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 13px; overflow: hidden;
+      cursor: pointer; display: flex; flex-direction: column; box-shadow: var(--shadow-card);
+      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .gallery-card:hover { transform: translateY(-2px); border-color: rgba(8,126,96,0.38); box-shadow: var(--shadow-hover); }
+    .gallery-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-hover); }
+    .card-thumb { position: relative; width: 100%; aspect-ratio: 4 / 3; background: var(--thumb-bg); overflow: hidden; display: grid; place-items: center; border-bottom: 1px solid var(--line); }
+    .card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .card-thumb.loading::after { content: ""; position: absolute; inset: 0; background: var(--shimmer); background-size: 220% 100%; animation: vfShimmer 1.5s infinite linear; }
+    @keyframes vfShimmer { 0% { background-position: 100% 0; } 100% { background-position: -120% 0; } }
+    .thumb-placeholder { padding: 14px; text-align: center; color: var(--muted); font-size: 12px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+    .thumb-placeholder.failed { color: var(--danger); }
+    .pill-overlay { position: absolute; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; backdrop-filter: blur(8px); pointer-events: none; }
+    .pill-status { top: 9px; left: 9px; background: rgba(18,24,20,0.72); color: #fff; }
+    .pill-status.ok { background: rgba(8,126,96,0.88); color: #fff; }
+    .pill-status.err { background: rgba(185,68,50,0.88); color: #fff; }
+    .pill-status.run { background: rgba(181,128,50,0.88); color: #fff; }
+    .pill-src { bottom: 9px; right: 9px; background: rgba(18,24,20,0.68); color: #e8eee9; }
+    .card-body { padding: 11px 13px 12px; display: flex; flex-direction: column; gap: 6px; flex: 1; justify-content: space-between; }
+    .card-prompt { font-size: 12.5px; font-weight: 600; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .card-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 125px; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
     .right { text-align: right; }
     .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12px; }
     .log-box { background: #0f1411; color: #dbe5de; padding: 12px; border-radius: 8px; max-height: 300px; overflow: auto; white-space: pre-wrap; font-size: 11.5px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
-    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
@@ -64,7 +124,13 @@
 
   <section id="viewTasks">
     <div class="toolbar">
-      <input id="qInput" class="input" type="search" placeholder="搜索精修任务号" oninput="renderTaskItems()">
+      <input id="qInput" class="input" type="search" placeholder="搜索精修工序或任务号" oninput="renderTaskItems()">
+      <div class="chip-group" role="group" aria-label="状态筛选">
+        <button type="button" class="chip active" id="stAll" onclick="setStatusFilter('all')">全部</button>
+        <button type="button" class="chip" id="stDone" onclick="setStatusFilter('succeeded')">已出图</button>
+        <button type="button" class="chip" id="stActive" onclick="setStatusFilter('active')">进行中</button>
+        <button type="button" class="chip" id="stFail" onclick="setStatusFilter('failed')">失败</button>
+      </div>
       <select id="srcFilter" class="select" onchange="renderTaskItems()">
         <option value="all">全部来源</option>
         <option value="ui">UI 试跑</option>
@@ -72,13 +138,15 @@
       </select>
       <button type="button" class="btn" onclick="loadTasks()">刷新</button>
       <button type="button" class="btn primary" onclick="toggleNewTask()">+ 新建任务</button>
+      <span class="toolbar-spacer"></span>
+      <span id="taskSummaryStat" class="summary-stat"></span>
     </div>
     <div id="newTaskPanel" class="panel compare-stage" hidden>
       <div class="panel-head">
         <span>新建非破坏性精修任务</span>
         <button type="button" class="btn" onclick="toggleNewTask()">收起</button>
       </div>
-      <div class="toolbar">
+      <div class="toolbar" style="margin-bottom:0">
         <input id="srcArtifactInput" class="input" type="text" placeholder="输入源素材编号">
         <select id="opSelect" class="select">
           <option value="portrait_retouch">人像肤色与毛孔精修</option>
@@ -100,7 +168,7 @@
           <button type="button" class="tab" id="cmpModeAfter" onclick="setCompareMode('after')">分层合成结果</button>
         </div>
       </div>
-      <div id="compareEmpty" class="sub">选择已完成精修任务即可通过卷轴实时对比原底图与非破坏性图层合成效果。</div>
+      <div id="compareEmpty" class="sub">选择下方已出图精修任务即可通过卷轴实时对比原底图与非破坏性图层合成效果。</div>
       <div id="compareActive" hidden>
         <div class="split-viewport" id="splitViewport">
           <img id="compareAfterImg" alt="分层合成结果">
@@ -164,7 +232,18 @@
     </div>
   </section>
   <script>
-    let allTasks = [], allEvents = [], eventPage = 1, selectedTaskId = '', compareMode = 'split', hostReadySent = false;
+    const OP_LABELS = {
+      portrait_retouch: '人像肤色与毛孔精修',
+      color_grade: '精准调色与电影定调',
+      apply_sfx_makeup: '写实特效伤妆叠层',
+      add_atmosphere: '深度分层体积烟雾',
+      composite_patch: '局部无痕贴回',
+      export_review: '导出分层对照图',
+      'document.inspect': '分层工程结构审查'
+    };
+    let allTasks = [], allEvents = [], eventPage = 1, selectedTaskId = '', statusFilter = 'all', compareMode = 'split', hostReadySent = false;
+    const hydratedPreviews = new Map(), thumbHydrating = new Set();
+
     function notifyHostReady() {
       if (hostReadySent) return;
       try {
@@ -179,6 +258,13 @@
     function resolveAppSDK() {
       return window.AppSDK || window.__VF_APP_SDK__ || window.$wujie?.props?.appSDK || window.$wujie?.props?.sdk || null;
     }
+    try {
+      const sdk = resolveAppSDK();
+      if (sdk && sdk.theme && typeof sdk.theme.subscribe === 'function') {
+        sdk.theme.subscribe(next => { document.documentElement.dataset.theme = next === 'dark' ? 'dark' : 'light'; });
+      }
+    } catch (_) {}
+
     async function apiCall(method, path, bodyObj) {
       const sdk = resolveAppSDK();
       if (sdk && typeof sdk.app?.request === 'function') {
@@ -202,6 +288,28 @@
       const r = await fetch(path, opts);
       const data = await r.json().catch(() => ({}));
       return { ok: r.ok, status: r.status, data };
+    }
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    function formatShortTime(iso) {
+      if (!iso) return '-';
+      return String(iso).replace('T', ' ').replace(/\.\d+Z$/, 'Z').replace('Z', '');
+    }
+    function describeTask(t) {
+      const p = (t && t.params) || {};
+      const op = p.operation || t.tool || '';
+      const label = OP_LABELS[op] || op || '非破坏性图像精修';
+      const src = p.source_file_id || p.source_artifact_id || p.input_artifact || '';
+      return src ? `${label} · ${src}` : label;
+    }
+    function setStatusFilter(next) {
+      statusFilter = next;
+      document.getElementById('stAll').classList.toggle('active', next === 'all');
+      document.getElementById('stDone').classList.toggle('active', next === 'succeeded');
+      document.getElementById('stActive').classList.toggle('active', next === 'active');
+      document.getElementById('stFail').classList.toggle('active', next === 'failed');
+      renderTaskItems();
     }
     function updateSplitPosition(val) {
       const pct = Math.max(0, Math.min(100, Number(val) || 0));
@@ -249,6 +357,9 @@
       const res = t.result || {};
       const inUrl = t.inputPreviewUrl || res.input_preview_url || res.inputPreviewUrl || '';
       const outUrl = t.outputPreviewUrl || res.output_preview_url || res.outputPreviewUrl || '';
+      if (outUrl && !hydratedPreviews.has(t.taskId)) {
+        hydratedPreviews.set(t.taskId, outUrl);
+      }
       if (!inUrl && !outUrl) {
         document.getElementById('compareActive').hidden = true;
         document.getElementById('compareEmpty').hidden = false;
@@ -263,6 +374,21 @@
       document.getElementById('compareMeta').textContent = `任务 ${t.taskId} · 状态 ${t.status}${rev}`;
       document.getElementById('compareSlider').value = '50';
       setCompareMode(compareMode);
+    }
+    async function hydrateMissingCardThumb(taskId) {
+      if (!taskId || thumbHydrating.has(taskId) || hydratedPreviews.has(taskId)) return;
+      thumbHydrating.add(taskId);
+      try {
+        const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
+        if (!r.ok || !r.data) return;
+        const outUrl = r.data.outputPreviewUrl || (r.data.result && (r.data.result.output_preview_url || r.data.result.outputPreviewUrl)) || '';
+        if (outUrl) {
+          hydratedPreviews.set(taskId, outUrl);
+          renderTaskItems();
+        }
+      } finally {
+        thumbHydrating.delete(taskId);
+      }
     }
     function switchTab(tab) {
       document.getElementById('viewTasks').hidden = tab !== 'tasks';
@@ -293,14 +419,68 @@
     function renderTaskItems() {
       const q = (document.getElementById('qInput').value || '').trim().toLowerCase();
       const src = document.getElementById('srcFilter').value;
+      const isDone = st => st === 'succeeded' || st === 'completed';
+      const doneTotal = allTasks.filter(t => isDone(t.status)).length;
+      const runTotal = allTasks.filter(t => t.status === 'queued' || t.status === 'running').length;
+      const failTotal = allTasks.filter(t => t.status === 'failed').length;
+      document.getElementById('stAll').textContent = `全部 ${allTasks.length}`;
+      document.getElementById('stDone').textContent = `已出图 ${doneTotal}`;
+      document.getElementById('stActive').textContent = `进行中 ${runTotal}`;
+      document.getElementById('stFail').textContent = `失败 ${failTotal}`;
+      document.getElementById('taskSummaryStat').textContent = `本算子共 ${allTasks.length} 条任务 · 已出图 ${doneTotal} 张`;
+
       const items = allTasks.filter(t => {
         if (src !== 'all' && t.source !== src) return false;
-        if (q && !String(t.taskId || '').toLowerCase().includes(q)) return false;
+        if (statusFilter === 'succeeded' && !isDone(t.status)) return false;
+        if (statusFilter === 'active' && t.status !== 'queued' && t.status !== 'running') return false;
+        if (statusFilter === 'failed' && t.status !== 'failed') return false;
+        if (q) {
+          const hay = `${t.taskId || ''} ${describeTask(t)} ${t.errorCode || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
         return true;
       });
-      document.getElementById('taskGrid').innerHTML = items.map(t =>
-        `<article class="card selectable${selectedTaskId === t.taskId ? ' selected' : ''}" data-task-id="${t.taskId}" onclick="selectTaskForCompare('${t.taskId}')"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div><div class="sub">${t.createdAt}</div></article>`
-      ).join('') || '<div class="sub">暂无任务记录</div>';
+      const toHydrate = [];
+      document.getElementById('taskGrid').innerHTML = items.map(t => {
+        const sel = selectedTaskId === t.taskId ? ' selected' : '';
+        const done = isDone(t.status);
+        const stCls = done ? 'ok' : (t.status === 'failed' ? 'err' : 'run');
+        const stText = done ? '已出图' : (t.status === 'failed' ? '失败' : (t.status === 'running' ? '运行中' : '排队中'));
+        const summary = describeTask(t);
+        const res = t.result || {};
+        const preview = t.outputPreviewUrl || res.output_preview_url || res.outputPreviewUrl || hydratedPreviews.get(t.taskId) || '';
+        let thumbCls = 'card-thumb';
+        let thumbInner = '';
+        if (done) {
+          if (preview) {
+            thumbInner = `<img loading="lazy" src="${escapeHtml(preview)}" alt="${escapeHtml(summary)}">`;
+          } else {
+            thumbCls += ' loading';
+            thumbInner = `<div class="thumb-placeholder"><span>加载成片预览…</span></div>`;
+            if (toHydrate.length < 12) toHydrate.push(t.taskId);
+          }
+        } else if (t.status === 'failed') {
+          thumbInner = `<div class="thumb-placeholder failed"><span>${escapeHtml(t.errorCode || '精修未完成')}</span></div>`;
+        } else {
+          thumbCls += ' loading';
+          thumbInner = `<div class="thumb-placeholder"><span>精修处理中…</span></div>`;
+        }
+        return `<article class="gallery-card${sel}" data-task-id="${escapeHtml(t.taskId)}" onclick="selectTaskForCompare('${escapeHtml(t.taskId)}')">
+          <div class="${thumbCls}">
+            ${thumbInner}
+            <span class="pill-overlay pill-status ${stCls}">${stText}</span>
+            <span class="pill-overlay pill-src">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'}</span>
+          </div>
+          <div class="card-body">
+            <div class="card-prompt" title="${escapeHtml(summary)}">${escapeHtml(summary)}</div>
+            <div class="card-foot">
+              <span class="card-id" title="${escapeHtml(t.taskId)}">${escapeHtml(t.taskId)}</span>
+              <span>${escapeHtml(formatShortTime(t.createdAt))}</span>
+            </div>
+          </div>
+        </article>`;
+      }).join('') || '<div class="sub">当前筛选条件下暂无任务记录</div>';
+      toHydrate.forEach(id => hydrateMissingCardThumb(id));
     }
     async function loadTasks() {
       try {
@@ -324,7 +504,7 @@
       document.getElementById('eventPageInfo').textContent = `第 ${eventPage} / ${pages} 页 · 每页 10 条`;
       const slice = capped.slice((eventPage - 1) * 10, eventPage * 10);
       document.getElementById('eventRows').innerHTML = slice.map(e =>
-        `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><strong>${e.reason || 'Event'}</strong> · ${e.message || ''}</div>`
+        `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><strong>${escapeHtml(e.reason || 'Event')}</strong> · ${escapeHtml(e.message || '')}</div>`
       ).join('') || '<div class="sub">暂无事件记录</div>';
     }
     function stepEvents(delta) { eventPage += delta; renderEvents(); }
@@ -335,11 +515,11 @@
       document.getElementById('sumReplicas').textContent = `${active} / 1`;
       if (jobs.length > 0) {
         document.getElementById('workloadBody').innerHTML = jobs.map(j => `<tr>
-          <td>${j.name}</td>
-          <td>${j.state || j.status || '已完成'}</td>
+          <td>${escapeHtml(j.name)}</td>
+          <td>${escapeHtml(j.state || j.status || '已完成')}</td>
           <td>CPU 2 核 · 内存 4 GiB · GPU 0 卡</td>
-          <td>${j.duration || (j.durationMs ? j.durationMs + ' ms' : '-')}</td>
-          <td class="right"><button class="icon-btn danger" title="删除作业" onclick="deleteJob('${j.name}')">🗑</button></td>
+          <td>${escapeHtml(j.duration || (j.durationMs ? j.durationMs + ' ms' : '-'))}</td>
+          <td class="right"><button class="icon-btn danger" title="删除作业" onclick="deleteJob('${escapeHtml(j.name)}')">🗑</button></td>
         </tr>`).join('');
       } else {
         document.getElementById('workloadBody').innerHTML = `<tr>

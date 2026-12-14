@@ -142,7 +142,7 @@ func mergeProps(extra map[string]any) map[string]any {
 func PhotoCraftSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.1.18",
+		AppVersion:  "0.1.19",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -446,8 +446,18 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
+		budgetUsed := 0
+		const maxListPreviewBytes = 1800 << 10
 		for i := range items {
 			populateTaskPreviews(&items[i])
+			items[i].InputPreviewURL = ""
+			if items[i].OutputPreviewURL != "" {
+				if budgetUsed+len(items[i].OutputPreviewURL) <= maxListPreviewBytes {
+					budgetUsed += len(items[i].OutputPreviewURL)
+				} else {
+					items[i].OutputPreviewURL = ""
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
