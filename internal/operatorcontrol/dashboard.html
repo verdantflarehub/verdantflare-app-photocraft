@@ -116,35 +116,35 @@
       <p class="sub">{{SUBTITLE}}</p>
     </div>
     <div class="tabs" role="tablist" aria-label="视图切换">
-      <button type="button" class="tab active" id="tabTasks" onclick="switchTab('tasks')">任务列表</button>
-      <button type="button" class="tab" id="tabEngine" onclick="switchTab('engine')">引擎监控</button>
+      <button type="button" class="tab active" id="tabTasks" data-act="switch-tab" data-val="tasks">任务列表</button>
+      <button type="button" class="tab" id="tabEngine" data-act="switch-tab" data-val="engine">引擎监控</button>
     </div>
   </header>
   <div id="stopBanner" class="banner" role="alert">当前应用已停止，暂停受理新任务。</div>
 
   <section id="viewTasks">
     <div class="toolbar">
-      <input id="qInput" class="input" type="search" placeholder="搜索精修工序或任务号" oninput="renderTaskItems()">
+      <input id="qInput" class="input" type="search" placeholder="搜索精修工序或任务号">
       <div class="chip-group" role="group" aria-label="状态筛选">
-        <button type="button" class="chip active" id="stAll" onclick="setStatusFilter('all')">全部</button>
-        <button type="button" class="chip" id="stDone" onclick="setStatusFilter('succeeded')">已出图</button>
-        <button type="button" class="chip" id="stActive" onclick="setStatusFilter('active')">进行中</button>
-        <button type="button" class="chip" id="stFail" onclick="setStatusFilter('failed')">失败</button>
+        <button type="button" class="chip active" id="stAll" data-act="status-filter" data-val="all">全部</button>
+        <button type="button" class="chip" id="stDone" data-act="status-filter" data-val="succeeded">已出图</button>
+        <button type="button" class="chip" id="stActive" data-act="status-filter" data-val="active">进行中</button>
+        <button type="button" class="chip" id="stFail" data-act="status-filter" data-val="failed">失败</button>
       </div>
-      <select id="srcFilter" class="select" onchange="renderTaskItems()">
+      <select id="srcFilter" class="select">
         <option value="all">全部来源</option>
         <option value="ui">UI 试跑</option>
         <option value="mcp">MCP 调用</option>
       </select>
-      <button type="button" class="btn" onclick="loadTasks()">刷新</button>
-      <button type="button" class="btn primary" onclick="toggleNewTask()">+ 新建任务</button>
+      <button type="button" class="btn" data-act="reload-tasks">刷新</button>
+      <button type="button" class="btn primary" data-act="toggle-new">＋ 新建任务</button>
       <span class="toolbar-spacer"></span>
       <span id="taskSummaryStat" class="summary-stat"></span>
     </div>
     <div id="newTaskPanel" class="panel compare-stage" hidden>
       <div class="panel-head">
         <span>新建非破坏性精修任务</span>
-        <button type="button" class="btn" onclick="toggleNewTask()">收起</button>
+        <button type="button" class="btn" data-act="toggle-new">收起</button>
       </div>
       <div class="toolbar" style="margin-bottom:0">
         <input id="srcArtifactInput" class="input" type="text" placeholder="输入源素材编号">
@@ -156,16 +156,16 @@
           <option value="composite_patch">局部无痕贴回</option>
           <option value="export_review">导出分层对照图</option>
         </select>
-        <button type="button" class="btn primary" onclick="submitNewTask()">立即提交</button>
+        <button type="button" class="btn primary" data-act="submit-new">立即提交</button>
       </div>
     </div>
     <div id="compare-stage" class="panel compare-stage">
       <div class="panel-head">
         <span>图像精修分屏对比</span>
         <div class="tabs">
-          <button type="button" class="tab active" id="cmpModeSplit" onclick="setCompareMode('split')">分屏卷轴对比</button>
-          <button type="button" class="tab" id="cmpModeBefore" onclick="setCompareMode('before')">精修前原图</button>
-          <button type="button" class="tab" id="cmpModeAfter" onclick="setCompareMode('after')">分层合成结果</button>
+          <button type="button" class="tab active" id="cmpModeSplit" data-act="compare-mode" data-val="split">分屏卷轴对比</button>
+          <button type="button" class="tab" id="cmpModeBefore" data-act="compare-mode" data-val="before">精修前原图</button>
+          <button type="button" class="tab" id="cmpModeAfter" data-act="compare-mode" data-val="after">分层合成结果</button>
         </div>
       </div>
       <div id="compareEmpty" class="sub">选择下方已出图精修任务即可通过卷轴实时对比原底图与非破坏性图层合成效果。</div>
@@ -179,7 +179,7 @@
         </div>
         <div class="split-controls" id="splitControls">
           <span class="sub">原图</span>
-          <input id="compareSlider" type="range" min="0" max="100" value="50" aria-label="前后图像对比滑块" oninput="updateSplitPosition(this.value)">
+          <input id="compareSlider" type="range" min="0" max="100" value="50" aria-label="前后图像对比滑块">
           <span class="sub" id="comparePct">50%</span>
           <span class="sub">精修后</span>
         </div>
@@ -199,7 +199,7 @@
       <div class="panel">
         <div class="panel-head">
           <span>工作负载</span>
-          <button type="button" class="icon-btn" title="刷新" aria-label="刷新" onclick="loadEngine()">↻</button>
+          <button type="button" class="icon-btn" title="刷新" aria-label="刷新" data-act="reload-engine">↻</button>
         </div>
         <table>
           <thead>
@@ -214,15 +214,15 @@
         <div class="pager">
           <span id="eventPageInfo">第 1 / 1 页 · 每页 10 条</span>
           <div>
-            <button type="button" class="btn" onclick="stepEvents(-1)">上一页</button>
-            <button type="button" class="btn" onclick="stepEvents(1)">下一页</button>
+            <button type="button" class="btn" data-act="step-events" data-val="-1">上一页</button>
+            <button type="button" class="btn" data-act="step-events" data-val="1">下一页</button>
           </div>
         </div>
       </div>
       <div class="panel">
         <div class="panel-head">
           <span>日志</span>
-          <select id="logContainer" class="select" onchange="loadLogs()">
+          <select id="logContainer" class="select">
             <option value="control">{{APP_ID}}-control</option>
             <option value="engine">{{APP_ID}}-engine</option>
           </select>
@@ -465,7 +465,7 @@
           thumbCls += ' loading';
           thumbInner = `<div class="thumb-placeholder"><span>精修处理中…</span></div>`;
         }
-        return `<article class="gallery-card${sel}" data-task-id="${escapeHtml(t.taskId)}" onclick="selectTaskForCompare('${escapeHtml(t.taskId)}')">
+        return `<article class="gallery-card${sel}" data-act="select-task" data-task-id="${escapeHtml(t.taskId)}">
           <div class="${thumbCls}">
             ${thumbInner}
             <span class="pill-overlay pill-status ${stCls}">${stText}</span>
@@ -518,8 +518,8 @@
           <td>${escapeHtml(j.name)}</td>
           <td>${escapeHtml(j.state || j.status || '已完成')}</td>
           <td>CPU 2 核 · 内存 4 GiB · GPU 0 卡</td>
-          <td>${escapeHtml(j.duration || (j.durationMs ? j.durationMs + ' ms' : '-'))}</td>
-          <td class="right"><button class="icon-btn danger" title="删除作业" onclick="deleteJob('${escapeHtml(j.name)}')">🗑</button></td>
+          <td>${escapeHtml(j.duration || (j.durationMs ? j.durationMs + ' ms' : '-')}</td>
+          <td class="right"><button type="button" class="icon-btn danger" title="删除作业" data-act="delete-job" data-val="${escapeHtml(j.name)}">🗑</button></td>
         </tr>`).join('');
       } else {
         document.getElementById('workloadBody').innerHTML = `<tr>
@@ -527,7 +527,7 @@
           <td>空闲 (按任务起停)</td>
           <td>CPU 2 核 · 内存 4 GiB · GPU 0 卡</td>
           <td>-</td>
-          <td class="right"><button class="icon-btn" title="启动模板作业" onclick="startTemplateJob()">▶</button></td>
+          <td class="right"><button type="button" class="icon-btn" title="启动模板作业" data-act="start-job">▶</button></td>
         </tr>`;
       }
       if (ev.ok && ev.data) { allEvents = ev.data.items || []; renderEvents(); }
@@ -549,6 +549,31 @@
       const r = await apiCall('GET', '/api/v1/engine/logs/' + encodeURIComponent(c));
       if (r.ok && r.data) { document.getElementById('logBox').textContent = r.data.logs || '暂无日志'; }
     }
+
+    document.addEventListener('click', e => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
+      if (!el) return;
+      const act = el.getAttribute('data-act');
+      const val = el.getAttribute('data-val') || '';
+      switch (act) {
+        case 'switch-tab': switchTab(val); break;
+        case 'status-filter': setStatusFilter(val); break;
+        case 'reload-tasks': loadTasks(); break;
+        case 'toggle-new': toggleNewTask(); break;
+        case 'submit-new': submitNewTask(); break;
+        case 'select-task': selectTaskForCompare(el.getAttribute('data-task-id') || ''); break;
+        case 'compare-mode': setCompareMode(val); break;
+        case 'reload-engine': loadEngine(); break;
+        case 'step-events': stepEvents(Number(val) || 0); break;
+        case 'start-job': startTemplateJob(); break;
+        case 'delete-job': deleteJob(val); break;
+      }
+    });
+    document.getElementById('qInput').addEventListener('input', renderTaskItems);
+    document.getElementById('srcFilter').addEventListener('change', renderTaskItems);
+    document.getElementById('compareSlider').addEventListener('input', e => updateSplitPosition(e.target.value));
+    document.getElementById('logContainer').addEventListener('change', loadLogs);
+
     loadTasks();
   </script>
 </body>
