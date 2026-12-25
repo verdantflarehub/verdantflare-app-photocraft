@@ -134,6 +134,13 @@ class StudioProjectClient:
         with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
             self._open(client, identity, project, revision, write)
 
+    def source_metadata(self, identity, ref, *, write):
+        ref.validate()
+        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
+            opened = self._open(client, identity, ref.project_id, ref.source_revision_id, write)
+            metadata, _ = self._metadata(client, identity, opened, ref.source_artifact_id)
+            return metadata
+
     def staged(self, identity, project, operation):
         return self.journal and self.journal.batch(self.journal.key(identity, project, operation)) is not None
 

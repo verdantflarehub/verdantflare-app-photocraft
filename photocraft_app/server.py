@@ -14,6 +14,7 @@ from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from PIL import Image
 
+from .budget import estimate, reject_limits
 from .config import AppConfig, PHOTOCRAFT_VERSION, PUBLIC_TOOLS
 from .engine_adapter import AdjustmentSpec, EngineAdapter, LayerOverlaySpec
 from .models import IdentityContext, OperationState, PhotoCraftError, SourceRef
@@ -76,6 +77,9 @@ class PhotoCraftService:
                 return any(embedded(v) for v in value)
             return isinstance(value, str) and (value.lower().startswith("data:") or len(value) > 1024)
 
+        reject_limits(arguments)
+        if name == "photocraft.budget":
+            return estimate(self, identity, arguments, embedded)
         if embedded(arguments):
             raise PhotoCraftError("INVALID_ARGUMENT", "Media must be supplied by fixed ID", 400)
         schema = next(tool["inputSchema"] for tool in self.list_tools() if tool["name"] == name)

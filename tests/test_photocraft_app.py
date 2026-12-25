@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -88,12 +89,75 @@ class PhotoCraftAppTests(unittest.TestCase):
             time.sleep(0.1)
         self.fail(f"Operation {op_id} did not reach terminal state within {timeout}s")
 
+    def test_budget_all_business_tools_without_processing(self):
+        svc = self.app.state.service
+        op, _ = svc.store.create_or_get(IdentityContext("user-1", "org-a"), "proj-1",
+                                        "photocraft.color_grade", "existing", {})
+        args = {"project_id": "proj-1", "source_revision_id": "rev-0",
+                "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001"}
+        with (patch.object(svc.store, "create_or_get", side_effect=AssertionError),
+              patch.object(self.project_client, "pull_source", side_effect=AssertionError),
+              patch.object(self.project_client, "commit_outputs", side_effect=AssertionError),
+              patch.object(svc._queue, "put", side_effect=AssertionError)):
+            for tool in PUBLIC_TOOLS:
+                if tool == "photocraft.budget":
+                    continue
+                spec = dict(args)
+                if tool == "photocraft.operation.get":
+                    spec = {"operation_id": op.operation_id}
+                if tool == "photocraft.composite_patch":
+                    spec.update(roi_box=[10, 20, 80, 90], patch_artifact_id="vfa1_00000000-0000-7000-8000-000000000004")
+                result = self._rpc("tools/call", {"name": "photocraft.budget", "arguments": {
+                    "tool": tool, "arguments": spec}}).json()["result"]
+                self.assertFalse(result["isError"], result)
+                quote = result["structuredContent"]
+                self.assertEqual(set(quote), {"tool", "estimated_at", "basis", "items", "status", "reason", "points"})
+                self.assertEqual((quote["tool"], quote["status"], quote["items"], quote["points"]), (tool, "free", [], None))
+                count = 0 if tool in ("photocraft.operation.get", "photocraft.document.inspect") else 3
+                self.assertEqual(quote["basis"]["output_count"], count)
+                if tool == "photocraft.composite_patch":
+                    self.assertEqual(quote["basis"]["roi"], {"width": 70, "height": 70})
+                self.assertNotIn("vfa1_", str(quote))
+            self.assertEqual(svc.store.get_for_identity(IdentityContext("user-1", "org-a"), op.operation_id), op)
+
+    def test_budget_acl_shape_and_metadata(self):
+        svc = self.app.state.service
+        args = {"project_id": "proj-1", "source_revision_id": "rev-0",
+                "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001"}
+        identity = IdentityContext("user-1", "org-a")
+        def quote(target, spec, actor=identity):
+            return svc.call_tool(actor, "photocraft.budget", {"tool": target, "arguments": spec})
+        grade = "photocraft.color_grade"
+        with patch.object(self.project_client, "source_metadata", return_value={"width": 1024, "height": 512, "size": 99}):
+            q = quote(grade, args | {"crop_box": [0, 0, 32, 64], "curves": {}})
+            self.assertEqual(q["basis"]["width"], 1024)
+            self.assertEqual(q["basis"]["crop"], {"width": 32, "height": 64})
+        for tool, spec, code in (
+                ("photocraft.budget", {}, "tool_not_found"),
+                ("image.edit", {}, "tool_not_found"),
+                (grade, {}, "invalid_argument"),
+                (grade, args | {"points": None}, "unsupported_parameter"),
+                (grade, args | {"crop_box": [1, 1, 1, 1]}, "invalid_argument"),
+                (grade, args | {"source_revision_id": "unrelated"}, "ASSET_NOT_FOUND"),
+                ("photocraft.composite_patch", args | {"roi_box": [0, 0, 1, 1],
+                 "patch_artifact_id": "vfa1_00000000-0000-7000-8000-000000000007"}, "ASSET_NOT_FOUND")):
+            with self.assertRaises(PhotoCraftError) as caught:
+                quote(tool, spec)
+            self.assertEqual(caught.exception.code, code)
+        with self.assertRaises(PhotoCraftError) as caught:
+            quote(grade, args, IdentityContext("user-ro", "org-a"))
+        self.assertEqual(caught.exception.http_status, 403)
+        with self.assertRaises(PhotoCraftError) as caught:
+            svc.call_tool(identity, grade, args | {"budget_limit": None})
+        self.assertEqual(caught.exception.code, "unsupported_parameter")
+        self.assertEqual(caught.exception.details["field"], "budget_limit")
+
     def test_01_tools_list_and_command_batch_hidden(self) -> None:
         r = self._rpc("tools/list")
         self.assertEqual(r.status_code, 200)
         names = tuple(t["name"] for t in r.json()["result"]["tools"])
         self.assertEqual(names, PUBLIC_TOOLS)
-        self.assertEqual(len(names), 8)
+        self.assertEqual(len(names), 9)
 
         reg = build_etcd_registration(self.cfg, installation_id="inst-1")
         self.assertEqual(tuple(t["name"] for t in reg["tools"]), PUBLIC_TOOLS)

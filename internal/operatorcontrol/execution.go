@@ -110,7 +110,7 @@ func ComputeJobTemplateDigest(raw []byte) (string, error) {
 // DefaultRetouchTemplateDigest computes the canonical digest for charts/photocraft/operator/job-templates/retouch.json.
 func DefaultRetouchTemplateDigest(image string) string {
 	if strings.TrimSpace(image) == "" {
-		image = "registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:photocraft-v0.1.18"
+		image = "registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:photocraft-v0.1.20"
 	}
 	m := JobTemplateManifest{
 		Name:                    "retouch",

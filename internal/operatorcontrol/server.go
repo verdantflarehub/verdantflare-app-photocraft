@@ -165,9 +165,10 @@ func mergeProps(extra map[string]any) map[string]any {
 	m["timeout_seconds"] = map[string]any{"type": "integer"}
 	m["crop_box"] = map[string]any{"type": "array"}
 	if extra["lut_preset"] != nil {
-		for _, k := range []string{"lut_opacity", "grain_amount", "grain_seed"} {
+		for _, k := range []string{"lut_opacity", "grain_amount"} {
 			m[k] = map[string]any{"type": "number"}
 		}
+		m["grain_seed"] = map[string]any{"type": "integer"}
 		for _, k := range []string{"color_balance", "curves"} {
 			m[k] = map[string]any{"type": "object"}
 		}
@@ -186,9 +187,9 @@ func mergeProps(extra map[string]any) map[string]any {
 }
 
 func PhotoCraftSpec() OperatorSpec {
-	return OperatorSpec{
+	spec := OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.1.19",
+		AppVersion:  "0.1.20",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -308,6 +309,8 @@ func PhotoCraftSpec() OperatorSpec {
 			},
 		},
 	}
+	spec.Tools = append(spec.Tools, budgetSpec(spec.Tools))
+	return spec
 }
 
 func NewServer(spec OperatorSpec) *Server {
@@ -329,7 +332,7 @@ func (s *Server) EffectiveAppVersion() string {
 	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
 		return v
 	}
-	return "0.1.18"
+	return "0.1.20"
 }
 
 func (s *Server) InitStoreFromEnv(ctx context.Context) error {
@@ -669,6 +672,13 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "TOOL_NOT_FOUND", "unknown tool")
 			return
 		}
+		if rejectBudgetFields(w, rpc.ID, call.Arguments, "") {
+			return
+		}
+		if call.Name == budgetTool {
+			s.handleBudget(w, r, rpc.ID, call.Arguments, userID, orgID)
+			return
+		}
 		if s.isStoppedNow(r.Context()) {
 			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
 			if call.Name != "photocraft.operation.get" {
@@ -829,6 +839,10 @@ func (s *Server) callAndWriteUpstreamTool(w http.ResponseWriter, r *http.Request
 			}
 		}
 		writeMCPToolResult(w, status, rpcID, payload, true)
+		return
+	}
+	if toolName == budgetTool && (status != http.StatusOK || !validLocalQuote(payload, arguments["tool"])) {
+		writeMCPToolError(w, http.StatusBadGateway, rpcID, "INVALID_QUOTE", "Invalid PhotoCraft quote")
 		return
 	}
 	writeMCPToolResult(w, http.StatusOK, rpcID, payload, false)

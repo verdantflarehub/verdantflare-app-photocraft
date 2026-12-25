@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from .config import AppConfig, PUBLIC_TOOLS
+from .config import AppConfig, BUSINESS_TOOLS, PUBLIC_TOOLS
 from .models import FIXED_ID
 
 logger = logging.getLogger(__name__)
@@ -153,6 +153,13 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                          lut_opacity={"type": "number"})
         if "anchor_region" in props:
             props["angle_deg"] = {"type": "number"}
+    tools.append({
+        "name": "photocraft.budget",
+        "description": "Read-only estimate of a PhotoCraft operation without processing media or creating a task.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["tool", "arguments"],
+                        "properties": {"tool": {"type": "string", "enum": list(BUSINESS_TOOLS)},
+                                       "arguments": {"type": "object"}}},
+    })
     return tools
 
 
