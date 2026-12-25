@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import io
 import json
 import queue
 import threading
@@ -38,26 +36,6 @@ from .sandbox import task_sandbox
 from .studio_project_client import StudioProjectClient
 
 
-def _build_preview_data_url(path: Path, max_dim: int = 480) -> str:
-    """Encode a bounded thumbnail data URL for Wujie Split Slider comparison."""
-    try:
-        with Image.open(path) as im:
-            rgb = im.convert("RGB")
-            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            rgb.save(buf, format="PNG", optimize=True)
-            raw = buf.getvalue()
-            mime = "image/png"
-            if len(raw) > 160 * 1024:
-                buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=86, optimize=True)
-                raw = buf.getvalue()
-                mime = "image/jpeg"
-            return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-    except Exception:
-        return ""
-
-
 class PhotoCraftService:
     """Core service coordinating serial execution (concurrency=1), sandbox isolation, and Project commits."""
 
@@ -73,6 +51,8 @@ class PhotoCraftService:
         self.project_client = project_client
         self.engine = engine or EngineAdapter(config.photocraft_cli, config.default_timeout_seconds)
         self._queue: queue.Queue[tuple[str, IdentityContext, dict[str, Any]]] = queue.Queue()
+        self._admission = threading.Lock()
+        self._active = set()
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._worker_loop, name="photocraft-serial-worker", daemon=True)
         self._worker.start()
@@ -88,11 +68,34 @@ class PhotoCraftService:
     def call_tool(self, identity: IdentityContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in PUBLIC_TOOLS:
             raise PhotoCraftError("TOOL_NOT_FOUND", f"Tool '{name}' is not available on public MCP", 404)
+        def embedded(value):
+            if isinstance(value, dict):
+                return any(k in {"content_ref", "base64", "image_base64", "bytes", "data_url"} or embedded(v)
+                           for k, v in value.items())
+            if isinstance(value, list):
+                return any(embedded(v) for v in value)
+            return isinstance(value, str) and (value.lower().startswith("data:") or len(value) > 1024)
+
+        if embedded(arguments):
+            raise PhotoCraftError("INVALID_ARGUMENT", "Media must be supplied by fixed ID", 400)
+        schema = next(tool["inputSchema"] for tool in self.list_tools() if tool["name"] == name)
+        if not isinstance(arguments, dict) or set(arguments) - schema["properties"].keys():
+            raise PhotoCraftError("INVALID_ARGUMENT", "Unknown PhotoCraft argument", 400)
+        if any(not isinstance(arguments.get(k), str) or not arguments[k].strip()
+               for k in schema["required"] if k != "roi_box"):
+            raise PhotoCraftError("INVALID_ARGUMENT", "Missing required argument", 400)
         if name == "photocraft.operation.get":
             op_id = str(arguments.get("operation_id", "")).strip()
             if not op_id:
                 raise PhotoCraftError("INVALID_ARGUMENT", "operation_id is required", 400)
-            return self.store.get_for_identity(identity, op_id).to_dict()
+            record = self.store.get_for_identity(identity, op_id)
+            if isinstance(self.project_client, StudioProjectClient):
+                self.project_client.authorize(identity, record.project_id, record.provenance.get("source_revision_id"))
+                with self._admission:
+                    if (record.state == OperationState.RUNNING and op_id not in self._active
+                            and self.project_client.staged(identity, record.project_id, "commit_" + op_id)):
+                        return dict(record.to_dict(), state="retryable")
+            return record.to_dict()
 
         if name == "photocraft.document.inspect":
             ref = self._parse_source_ref(arguments)
@@ -109,7 +112,23 @@ class PhotoCraftService:
         idempotency_key = str(arguments.get("idempotency_key", "")).strip()
         if not idempotency_key:
             raise PhotoCraftError("INVALID_ARGUMENT", "idempotency_key is required for async tools", 400)
+        existing = self.store.lookup(identity, ref.project_id, name, idempotency_key, arguments)
+        if existing:
+            if isinstance(self.project_client, StudioProjectClient):
+                self.project_client.authorize(identity, ref.project_id, ref.source_revision_id, write=True)
+                op = existing.operation_id
+                with self._admission:
+                    if (op not in self._active and existing.state in (OperationState.RUNNING, OperationState.RETRYABLE)
+                            and self.project_client.staged(identity, ref.project_id, "commit_" + op)
+                            and self.store.requeue(op)):
+                        self._active.add(op)
+                        self._queue.put((op, identity, {"tool": name, "arguments": arguments}))
+                existing = self.store.get_for_identity(identity, op)
+            return existing.to_dict()
         if name == "photocraft.composite_patch":
+            for field in ("patch_artifact_id", "mask_artifact_id"):
+                if field == "patch_artifact_id" or field in arguments:
+                    SourceRef(ref.project_id, ref.source_revision_id, arguments.get(field)).validate()
             roi_list = arguments.get("roi_box")
             if not isinstance(roi_list, list) or len(roi_list) != 4:
                 raise PhotoCraftError("INVALID_ARGUMENT", "roi_box must be [x1, y1, x2, y2]", 400)
@@ -131,9 +150,11 @@ class PhotoCraftService:
                 if x2 > bw or y2 > bh:
                     raise PhotoCraftError("INVALID_ARGUMENT", f"roi_box {arguments['roi_box']} exceeds image {bw}x{bh}", 400)
 
-        rec, created = self.store.create_or_get(identity, ref.project_id, name, idempotency_key, arguments)
-        if created:
-            self._queue.put((rec.operation_id, identity, {"tool": name, "arguments": arguments}))
+        with self._admission:
+            rec, created = self.store.create_or_get(identity, ref.project_id, name, idempotency_key, arguments)
+            if created:
+                self._active.add(rec.operation_id)
+                self._queue.put((rec.operation_id, identity, {"tool": name, "arguments": arguments}))
         return rec.to_dict()
 
     def _worker_loop(self) -> None:
@@ -148,15 +169,19 @@ class PhotoCraftService:
                 self.store.mark_completed(op_id, result, provenance)
                 print(f"[photocraft-worker] completed op_id={op_id} tool={job['tool']} rev={result.get('new_revision_id')}", flush=True)
             except PhotoCraftError as exc:
-                self.store.mark_failed(op_id, exc.to_dict(), OperationState.FAILED)
+                retry = exc.http_status >= 500 and isinstance(self.project_client, StudioProjectClient) and (
+                    self.project_client.staged(identity, job["arguments"]["project_id"], "commit_" + op_id))
+                self.store.mark_failed(op_id, exc.to_dict(), OperationState.RETRYABLE if retry else OperationState.FAILED)
                 print(f"[photocraft-worker] failed op_id={op_id} code={exc.code}", flush=True)
-            except Exception as exc:  # pragma: no cover - defensive catch
+            except Exception:  # pragma: no cover - defensive catch
                 self.store.mark_failed(
                     op_id,
-                    {"code": "INTERNAL_ERROR", "message": str(exc)},
+                    {"code": "INTERNAL_ERROR", "message": "Operation failed"},
                     OperationState.FAILED,
                 )
             finally:
+                with self._admission:
+                    self._active.discard(op_id)
                 self._queue.task_done()
 
     def _execute_job(
@@ -167,6 +192,11 @@ class PhotoCraftService:
         args: dict[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         ref = self._parse_source_ref(args)
+        if isinstance(self.project_client, StudioProjectClient):
+            saved = self.project_client.resume(identity, ref.project_id, "commit_" + op_id)
+            if saved:
+                committed, metadata, provenance = saved
+                return self._result(committed, metadata), provenance
         with task_sandbox(self.config.sandbox_root, op_id, cleanup=True) as sb:
             src_local = sb.resolve_read("source.png")
             pulled = self.project_client.pull_source(identity, ref, src_local)
@@ -270,13 +300,22 @@ class PhotoCraftService:
                 patch_ref = SourceRef(
                     project_id=ref.project_id,
                     source_revision_id=ref.source_revision_id,
-                    source_file_id=args.get("patch_file_id"),
                     source_artifact_id=args.get("patch_artifact_id"),
                 )
                 patch_local = sb.resolve_read("patch.png")
-                self.project_client.pull_source(identity, patch_ref, patch_local)
+                patch = self.project_client.pull_source(identity, patch_ref, patch_local)
+                self._validate_size_limits(patch_local, patch.size_bytes)
+                mask_local = None
+                if "mask_artifact_id" in args:
+                    mask_local = sb.resolve_read("mask.png")
+                    mask = self.project_client.pull_source(identity, SourceRef(
+                        ref.project_id, ref.source_revision_id, args["mask_artifact_id"]), mask_local)
+                    self._validate_size_limits(mask_local, mask.size_bytes)
+                    with Image.open(mask_local) as im:
+                        if im.size != (roi_box[2] - roi_box[0], roi_box[3] - roi_box[1]):
+                            raise PhotoCraftError("INVALID_MASK", "Mask must match ROI dimensions", 400)
                 feather_px = int(args.get("feather_px", 16))
-                comp = composite_roi_patch_layer(src_local, patch_local, roi_box, feather_px, sb.write_root)
+                comp = composite_roi_patch_layer(src_local, patch_local, roi_box, feather_px, sb.write_root, mask_path=mask_local)
                 overlays.append(LayerOverlaySpec("ROIPatchComposite", comp["patch_layer"], "Normal", 1.0))
                 metrics["roi"] = {"roi_box": list(roi_box), "feather_px": comp["feather_px"]}
 
@@ -346,12 +385,13 @@ class PhotoCraftService:
                 "source_revision_id": pulled.revision_id,
                 "source_artifact_id": pulled.artifact_id,
                 "source_sha256": pulled.sha256,
+                **{k: args[k] for k in ("patch_artifact_id", "mask_artifact_id") if k in args},
                 "engine_version": PHOTOCRAFT_VERSION,
                 "reversibility_max_diff": restore_diff,
                 "psd_tools_parity": psd_parity,
             }
-            input_preview_url = _build_preview_data_url(src_local)
-            output_preview_url = _build_preview_data_url(out_png)
+            metadata = {"layers": doc_info.get("layers", []), "metrics": metrics,
+                        "source_sha256_unchanged": sha256_file(src_local) == pulled.sha256}
             committed = self.project_client.commit_outputs(
                 identity=identity,
                 project_id=ref.project_id,
@@ -359,25 +399,20 @@ class PhotoCraftService:
                 commit_id=f"commit_{op_id}",
                 outputs={"png": out_png, "psd": out_psd, "comparison_ab": out_ab},
                 provenance=provenance,
+                metadata=metadata,
             )
-            result = {
-                "project_id": committed.project_id,
-                "new_revision_id": committed.revision_id,
-                "artifacts": committed.artifacts,
-                "layers": doc_info.get("layers", []),
-                "metrics": metrics,
-                "source_sha256_unchanged": sha256_file(src_local) == pulled.sha256,
-                "input_preview_url": input_preview_url,
-                "output_preview_url": output_preview_url,
-            }
-            return result, provenance
+            return self._result(committed, metadata), provenance
+
+    @staticmethod
+    def _result(committed, metadata):
+        return dict(metadata, project_id=committed.project_id, new_revision_id=committed.revision_id,
+                    artifacts=committed.artifacts)
 
     @staticmethod
     def _parse_source_ref(args: dict[str, Any]) -> SourceRef:
         ref = SourceRef(
             project_id=str(args.get("project_id", "")),
             source_revision_id=str(args.get("source_revision_id", "")),
-            source_file_id=args.get("source_file_id"),
             source_artifact_id=args.get("source_artifact_id"),
         )
         ref.validate()
@@ -425,6 +460,7 @@ def create_app(
             internal_token=cfg.internal_token,
             project_token=cfg.project_service_token,
             artifact_token=cfg.artifact_service_token,
+            journal_path=cfg.db_path,
         )
     else:
         pclient = LocalMockProjectClient(cfg.sandbox_root / "_mock_project_store")

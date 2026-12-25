@@ -58,7 +58,7 @@ func TestPhotoCraftControlEightToolsDashboardAndOnDemandJobMonitor(t *testing.T)
 	}
 
 	// 3. Submit async portrait_retouch + query via photocraft.operation.get
-	callBody := `{"jsonrpc":"2.0","id":"2","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-pc-1","source_revision_id":"rev-1","idempotency_key":"idem-pc-1","strength":"medium"}}}`
+	callBody := `{"jsonrpc":"2.0","id":"2","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-pc-1","source_revision_id":"rev-1","source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001","idempotency_key":"idem-pc-1","strength":"medium"}}}`
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(callBody))
 	req.Header.Set("X-User-Id", "u1")
 	req.Header.Set("X-Organization-Id", "org-1")

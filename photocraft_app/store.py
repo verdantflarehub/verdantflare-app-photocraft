@@ -70,6 +70,23 @@ class OperationStore:
                 """
             )
 
+    def lookup(self, identity, project, tool, key, params):
+        with self._connect() as conn:
+            row = conn.execute("""SELECT * FROM operations WHERE organization_id=? AND user_id=?
+                AND project_id=? AND tool_name=? AND idempotency_key=?""",
+                (identity.organization_id, identity.user_id, project, tool, key)).fetchone()
+        if row is None:
+            return None
+        if row["params_hash"] != canonical_params_hash(tool, params):
+            raise PhotoCraftError("IDEMPOTENCY_CONFLICT", "Operation parameters changed", 409)
+        return self._row_to_record(row)
+
+    def requeue(self, operation_id):
+        with self._lock, self._connect() as conn:
+            return conn.execute("""UPDATE operations SET state='running', queue_state='queued',
+                finished_at=NULL, error_json=NULL WHERE operation_id=? AND state IN ('running','retryable')""",
+                (operation_id,)).rowcount == 1
+
     def create_or_get(
         self,
         identity: IdentityContext,

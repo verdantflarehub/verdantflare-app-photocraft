@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import re
 from typing import Any
 
 
@@ -50,23 +51,21 @@ class IdentityContext:
     bearer_token: str = ""
 
 
+FIXED_ID = r"^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+
+
 @dataclass(frozen=True)
 class SourceRef:
     project_id: str
     source_revision_id: str
-    source_file_id: str | None = None
     source_artifact_id: str | None = None
 
     def validate(self) -> None:
         if not self.project_id or not self.source_revision_id:
             raise PhotoCraftError("INVALID_ARGUMENT", "project_id and source_revision_id are required", 400)
-        if not self.source_file_id and not self.source_artifact_id:
-            raise PhotoCraftError(
-                "INVALID_ARGUMENT",
-                "Either source_file_id or source_artifact_id must be provided",
-                400,
-            )
-        for val in (self.project_id, self.source_revision_id, self.source_file_id or "", self.source_artifact_id or ""):
+        if not isinstance(self.source_artifact_id, str) or not re.fullmatch(FIXED_ID, self.source_artifact_id):
+            raise PhotoCraftError("FORBIDDEN_SOURCE_REFERENCE", "Fixed Artifact ID required", 400)
+        for val in (self.project_id, self.source_revision_id):
             if "://" in val or ".." in val or val.startswith("/") or (len(val) > 1 and val[1] == ":"):
                 raise PhotoCraftError(
                     "FORBIDDEN_SOURCE_REFERENCE",
@@ -95,6 +94,16 @@ class OperationRecord:
     provenance: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        result = None
+        if self.result:
+            result = {k: self.result[k] for k in ("project_id", "new_revision_id", "metrics", "layers",
+                      "source_sha256_unchanged") if k in self.result}
+            result["artifacts"] = {}
+            for slot, item in self.result.get("artifacts", {}).items():
+                fixed = "vfa1_" + item["version_id"] if item.get("version_id") else item.get("artifact_id")
+                if isinstance(fixed, str) and re.fullmatch(FIXED_ID, fixed):
+                    receipt = {k: item[k] for k in ("filename", "mime", "sha256", "bytes") if k in item}
+                    result["artifacts"][slot] = dict(receipt, artifact_id=fixed)
         return {
             "operation_id": self.operation_id,
             "tool_name": self.tool_name,
@@ -105,7 +114,7 @@ class OperationRecord:
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-            "result": self.result,
+            "result": result,
             "error": self.error,
             "provenance": self.provenance,
         }

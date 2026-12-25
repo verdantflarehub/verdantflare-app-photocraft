@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import time
+import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from .models import IdentityContext, PhotoCraftError, SourceRef
+
+
+def _uuid7_str() -> str:
+    """Generate RFC 9562 UUIDv7 string using stdlib only."""
+    ts_ms = int(time.time() * 1000) & ((1 << 48) - 1)
+    rand_a = int.from_bytes(os.urandom(2), "big") & 0x0FFF
+    rand_b = int.from_bytes(os.urandom(8), "big") & ((1 << 62) - 1)
+    val = (ts_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
+    return str(uuid.UUID(int=val))
 
 
 @dataclass(frozen=True)
@@ -39,6 +50,7 @@ class ProjectStorageClient(Protocol):
         commit_id: str,
         outputs: dict[str, Path],
         provenance: dict[str, Any],
+        *, metadata: dict[str, Any] | None = None,
     ) -> CommittedRevision: ...
 
 
@@ -68,7 +80,7 @@ class LocalMockProjectClient:
         perm = self.acl.get((identity.organization_id, identity.user_id, ref.project_id))
         if not perm or not perm.get("read"):
             raise PhotoCraftError("PERMISSION_DENIED", "Read permission denied for target project", 403)
-        key_id = ref.source_file_id or ref.source_artifact_id or ""
+        key_id = ref.source_artifact_id or ""
         src = self.assets.get((ref.project_id, ref.source_revision_id, key_id))
         if src is None or not src.is_file():
             raise PhotoCraftError("ASSET_NOT_FOUND", "Referenced project artifact revision not found", 404)
@@ -91,6 +103,7 @@ class LocalMockProjectClient:
         commit_id: str,
         outputs: dict[str, Path],
         provenance: dict[str, Any],
+        *, metadata: dict[str, Any] | None = None,
     ) -> CommittedRevision:
         perm = self.acl.get((identity.organization_id, identity.user_id, project_id))
         if not perm or not perm.get("write"):
@@ -112,14 +125,13 @@ class LocalMockProjectClient:
             dst = rev_dir / path.name
             shutil.copy2(path, dst)
             raw = dst.read_bytes()
-            art_id = f"art_{uuid.uuid4().hex[:10]}"
+            art_id = "vfa1_" + _uuid7_str()
             self.assets[(project_id, new_rev, art_id)] = dst
             stored[name] = {
                 "artifact_id": art_id,
                 "filename": path.name,
                 "sha256": hashlib.sha256(raw).hexdigest(),
                 "bytes": len(raw),
-                "path": str(dst),
             }
         self.heads[project_id] = new_rev
         committed = CommittedRevision(project_id=project_id, revision_id=new_rev, artifacts=stored)

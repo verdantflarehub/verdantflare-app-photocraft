@@ -313,52 +313,37 @@ func (c *AppProjectACLClient) VerifyProjectAccess(ctx context.Context, userID, o
 		return "", "", &ControlError{Status: http.StatusBadGateway, Code: "PROJECT_OPEN_FAILED", Message: fmt.Sprintf("project open returned %d", resp.StatusCode)}
 	}
 	var snap struct {
+		ProjectID  string `json:"project_id"`
 		RevisionID string `json:"revision_id"`
 		Manifest   struct {
 			Files []struct {
-				FileID     string `json:"file_id"`
-				Path       string `json:"path"`
-				ContentRef struct {
-					StoreID    string `json:"store_id"`
-					ArtifactID string `json:"artifact_id"`
-					VersionID  string `json:"version_id"`
+				Ref struct {
+					Store    string `json:"store_id"`
+					Artifact string `json:"artifact_id"`
+					Version  string `json:"version_id"`
 				} `json:"content_ref"`
-				Content struct {
-					StoreID    string `json:"store_id"`
-					ArtifactID string `json:"artifact_id"`
-					VersionID  string `json:"version_id"`
-				} `json:"content"`
 			} `json:"files"`
 		} `json:"manifest"`
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if json.Unmarshal(raw, &snap) != nil {
-		return revisionID, firstNonEmpty(sourceArtifactID, sourceFileID), nil
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil || json.Unmarshal(raw, &snap) != nil || snap.ProjectID != projectID ||
+		snap.RevisionID == "" || revisionID != "" && snap.RevisionID != revisionID {
+		return "", "", ErrAssetNotFound
 	}
-	resolvedRev := firstNonEmpty(strings.TrimSpace(revisionID), strings.TrimSpace(snap.RevisionID))
-	resolvedArt := strings.TrimSpace(sourceArtifactID)
-	if sourceFileID != "" || sourceArtifactID != "" {
-		matched := false
-		for _, f := range snap.Manifest.Files {
-			artID := firstNonEmpty(f.ContentRef.ArtifactID, f.Content.ArtifactID)
-			if sourceFileID != "" && (f.FileID == sourceFileID || f.Path == sourceFileID) {
-				matched = true
-				if resolvedArt == "" {
-					resolvedArt = firstNonEmpty(artID, f.FileID)
-				}
-				break
-			}
-			if sourceArtifactID != "" && artID == sourceArtifactID {
-				matched = true
-				resolvedArt = artID
-				break
-			}
+	var store, artifact string
+	for _, file := range snap.Manifest.Files {
+		if "vfa1_"+file.Ref.Version != sourceArtifactID {
+			continue
 		}
-		if !matched {
+		if file.Ref.Store == "" || file.Ref.Artifact == "" || store != "" && (store != file.Ref.Store || artifact != file.Ref.Artifact) {
 			return "", "", ErrAssetNotFound
 		}
+		store, artifact = file.Ref.Store, file.Ref.Artifact
 	}
-	return resolvedRev, resolvedArt, nil
+	if store == "" {
+		return "", "", ErrAssetNotFound
+	}
+	return snap.RevisionID, sourceArtifactID, nil
 }
 
 func newUUIDv7() string {

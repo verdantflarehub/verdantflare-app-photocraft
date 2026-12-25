@@ -300,7 +300,7 @@
       const p = (t && t.params) || {};
       const op = p.operation || t.tool || '';
       const label = OP_LABELS[op] || op || '非破坏性图像精修';
-      const src = p.source_file_id || p.source_artifact_id || p.input_artifact || '';
+      const src = p.source_artifact_id || '';
       return src ? `${label} · ${src}` : label;
     }
     function setStatusFilter(next) {
@@ -348,47 +348,67 @@
         updateSplitPosition(document.getElementById('compareSlider').value);
       }
     }
+    const fixedId = /^vfa1_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+    const handle = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
+    const contentPath = new RegExp('^/studio/dashboards/' + handle + '/content/' + handle + '$');
+    let selection = 0, generation = 0, pendingSubmission;
+    async function readPreview(t, before) {
+      const result = t.result || {};
+      const id = before ? t.params?.source_artifact_id : result.artifacts?.png?.artifact_id;
+      const revision = before ? t.params?.source_revision_id : result.new_revision_id;
+      const digest = before ? result.provenance?.source_sha256 : result.artifacts?.png?.sha256;
+      if (!fixedId.test(id) || !revision || !t.projectId) return '';
+      try {
+        const v = await resolveAppSDK().capabilities.call('artifact.read', {
+          mode: 'download', artifact_id: id, project_id: t.projectId, revision_id: revision
+        });
+        if (v.status !== 'hit' || v.artifact_id !== id || !contentPath.test(v.content_path) ||
+            !/^image\/(png|jpeg|webp)$/.test(v.mime) || !/^[a-f0-9]{64}$/.test(v.sha256) ||
+            (digest && v.sha256 !== digest)) return '';
+        return v.content_path;
+      } catch (_) { return ''; }
+    }
+    function clearComparison() {
+      document.getElementById('compareActive').hidden = true;
+      document.getElementById('compareEmpty').hidden = false;
+      document.getElementById('compareEmpty').textContent = '暂无可预览图像。';
+      for (const id of ['compareBeforeImg', 'compareAfterImg']) {
+        document.getElementById(id).removeAttribute('src');
+      }
+    }
     async function selectTaskForCompare(taskId) {
+      const current = ++selection;
       selectedTaskId = taskId;
+      clearComparison();
       renderTaskItems();
       const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
-      if (!r.ok || !r.data) return;
-      const t = r.data;
-      const res = t.result || {};
-      const inUrl = t.inputPreviewUrl || res.input_preview_url || res.inputPreviewUrl || '';
-      const outUrl = t.outputPreviewUrl || res.output_preview_url || res.outputPreviewUrl || '';
-      if (outUrl && !hydratedPreviews.has(t.taskId)) {
-        hydratedPreviews.set(t.taskId, outUrl);
-      }
-      if (!inUrl && !outUrl) {
-        document.getElementById('compareActive').hidden = true;
-        document.getElementById('compareEmpty').hidden = false;
-        document.getElementById('compareEmpty').textContent = `任务 ${t.taskId} (${t.status}) 暂无可预览图像。`;
-        return;
+      if (current !== selection) return;
+      const t = r.ok && r.data?.taskId === taskId ? r.data : null;
+      const [before, after] = t ? await Promise.all([readPreview(t, true), readPreview(t, false)]) : ['', ''];
+      if (current !== selection) return;
+      hydratedPreviews.set(taskId, after);
+      renderTaskItems();
+      if (!before || !after) return;
+      for (const [id, path] of [['compareBeforeImg', before], ['compareAfterImg', after]]) {
+        const img = document.getElementById(id);
+        img.onerror = () => { if (current === selection) clearComparison(); };
+        img.src = path;
       }
       document.getElementById('compareEmpty').hidden = true;
       document.getElementById('compareActive').hidden = false;
-      document.getElementById('compareBeforeImg').src = inUrl || outUrl;
-      document.getElementById('compareAfterImg').src = outUrl || inUrl;
-      const rev = res.new_revision_id ? ` · 新修订 ${res.new_revision_id}` : '';
-      document.getElementById('compareMeta').textContent = `任务 ${t.taskId} · 状态 ${t.status}${rev}`;
+      document.getElementById('compareMeta').textContent = '任务 ' + taskId + ' · 状态 ' + t.status + ' · 新修订 ' + t.result.new_revision_id;
       document.getElementById('compareSlider').value = '50';
       setCompareMode(compareMode);
     }
-    async function hydrateMissingCardThumb(taskId) {
-      if (!taskId || thumbHydrating.has(taskId) || hydratedPreviews.has(taskId)) return;
-      thumbHydrating.add(taskId);
-      try {
-        const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
-        if (!r.ok || !r.data) return;
-        const outUrl = r.data.outputPreviewUrl || (r.data.result && (r.data.result.output_preview_url || r.data.result.outputPreviewUrl)) || '';
-        if (outUrl) {
-          hydratedPreviews.set(taskId, outUrl);
-          renderTaskItems();
-        }
-      } finally {
-        thumbHydrating.delete(taskId);
-      }
+    async function hydrateMissingCardThumb(t) {
+      const id = t.taskId, current = generation;
+      if (thumbHydrating.has(id) || hydratedPreviews.has(id)) return;
+      thumbHydrating.add(id);
+      const path = await readPreview(t, false);
+      if (current !== generation) return;
+      thumbHydrating.delete(id);
+      if (!hydratedPreviews.has(id)) hydratedPreviews.set(id, path);
+      renderTaskItems();
     }
     function switchTab(tab) {
       document.getElementById('viewTasks').hidden = tab !== 'tasks';
@@ -404,14 +424,24 @@
     async function submitNewTask() {
       const val = document.getElementById('srcArtifactInput').value.trim();
       const op = document.getElementById('opSelect').value;
-      if (!val) return;
+      if (!fixedId.test(val)) return;
+      const projectId = resolveAppSDK()?.context?.get()?.projectId;
+      if (!projectId) return;
+      const signature = JSON.stringify([projectId, val, op]);
+      if (pendingSubmission?.signature !== signature) {
+        pendingSubmission = { signature, key: crypto.randomUUID() };
+      }
+      const submission = pendingSubmission;
       const r = await apiCall('POST', '/api/v1/tasks', {
-        params: { input_artifact: val, operation: op, output_format: 'psd' }
+        projectId, idempotencyKey: submission.key,
+        params: { source_artifact_id: val, operation: op, output_format: 'psd' }
       });
       if (r.status === 409 && r.data && r.data.code === 'APP_STOPPED') {
         document.getElementById('stopBanner').style.display = 'block';
         return;
       }
+      if (!r.ok || pendingSubmission !== submission) return;
+      pendingSubmission = null;
       document.getElementById('srcArtifactInput').value = '';
       document.getElementById('newTaskPanel').hidden = true;
       loadTasks();
@@ -447,17 +477,20 @@
         const stCls = done ? 'ok' : (t.status === 'failed' ? 'err' : 'run');
         const stText = done ? '已出图' : (t.status === 'failed' ? '失败' : (t.status === 'running' ? '运行中' : '排队中'));
         const summary = describeTask(t);
-        const res = t.result || {};
-        const preview = t.outputPreviewUrl || res.output_preview_url || res.outputPreviewUrl || hydratedPreviews.get(t.taskId) || '';
+        const preview = hydratedPreviews.get(t.taskId);
         let thumbCls = 'card-thumb';
         let thumbInner = '';
         if (done) {
           if (preview) {
             thumbInner = `<img loading="lazy" src="${escapeHtml(preview)}" alt="${escapeHtml(summary)}">`;
           } else {
-            thumbCls += ' loading';
-            thumbInner = `<div class="thumb-placeholder"><span>加载成片预览…</span></div>`;
-            if (toHydrate.length < 12) toHydrate.push(t.taskId);
+            if (hydratedPreviews.has(t.taskId)) {
+              thumbInner = '<div class="thumb-placeholder">暂无可预览图像</div>';
+            } else {
+              thumbCls += ' loading';
+              thumbInner = `<div class="thumb-placeholder"><span>加载成片预览…</span></div>`;
+              if (!thumbHydrating.has(t.taskId) && thumbHydrating.size + toHydrate.length < 6) toHydrate.push(t);
+            }
           }
         } else if (t.status === 'failed') {
           thumbInner = `<div class="thumb-placeholder failed"><span>${escapeHtml(t.errorCode || '精修未完成')}</span></div>`;
@@ -484,11 +517,19 @@
     }
     async function loadTasks() {
       try {
+        const request = ++generation;
+        const project = resolveAppSDK()?.context?.get()?.projectId;
         const r = await apiCall('GET', '/api/v1/tasks');
-        if (!r.ok) return;
-        allTasks = (r.data && r.data.items) || [];
+        if (request !== generation) return;
+        selection++;
+        hydratedPreviews.clear();
+        thumbHydrating.clear();
+        clearComparison();
+        allTasks = (r.ok && r.data?.items || []).filter(t => !project || t.projectId === project);
         renderTaskItems();
-        if (!selectedTaskId) {
+        if (allTasks.some(t => t.taskId === selectedTaskId)) selectTaskForCompare(selectedTaskId);
+        else {
+          selectedTaskId = '';
           const doneTask = allTasks.find(t => t.status === 'succeeded' || t.status === 'completed');
           if (doneTask) selectTaskForCompare(doneTask.taskId);
         }
@@ -518,7 +559,7 @@
           <td>${escapeHtml(j.name)}</td>
           <td>${escapeHtml(j.state || j.status || '已完成')}</td>
           <td>CPU 2 核 · 内存 4 GiB · GPU 0 卡</td>
-          <td>${escapeHtml(j.duration || (j.durationMs ? j.durationMs + ' ms' : '-')}</td>
+          <td>${escapeHtml(j.duration || (j.durationMs ? j.durationMs + ' ms' : '-'))}</td>
           <td class="right"><button type="button" class="icon-btn danger" title="删除作业" data-act="delete-job" data-val="${escapeHtml(j.name)}">🗑</button></td>
         </tr>`).join('');
       } else {
@@ -574,6 +615,15 @@
     document.getElementById('compareSlider').addEventListener('input', e => updateSplitPosition(e.target.value));
     document.getElementById('logContainer').addEventListener('change', loadLogs);
 
+    resolveAppSDK()?.context?.subscribe?.(() => {
+      pendingSubmission = null;
+      selection++;
+      selectedTaskId = '';
+      clearComparison();
+      allTasks = [];
+      renderTaskItems();
+      loadTasks();
+    });
     loadTasks();
   </script>
 </body>

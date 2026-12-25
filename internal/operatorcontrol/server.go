@@ -122,17 +122,63 @@ type Server struct {
 	tasks      []TaskRecord
 }
 
+var fixedMediaID = regexp.MustCompile("^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+func embeddedMedia(value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for k, x := range v {
+			switch k {
+			case "content_ref", "base64", "image_base64", "bytes", "data_url", "source_file_id", "patch_file_id":
+				return true
+			}
+			if embeddedMedia(x) {
+				return true
+			}
+		}
+	case []any:
+		for _, x := range v {
+			if embeddedMedia(x) {
+				return true
+			}
+		}
+	case string:
+		return len(v) > 1024 || strings.HasPrefix(strings.ToLower(v), "data:")
+	}
+	return false
+}
+
+func mediaSchema() map[string]any {
+	return map[string]any{"type": "string", "pattern": fixedMediaID.String()}
+}
+
 func basePhotoCraftProps() map[string]any {
 	return map[string]any{
 		"project_id":         map[string]any{"type": "string"},
 		"source_revision_id": map[string]any{"type": "string"},
-		"source_file_id":     map[string]any{"type": "string"},
-		"source_artifact_id": map[string]any{"type": "string"},
+		"source_artifact_id": mediaSchema(),
 	}
 }
 
 func mergeProps(extra map[string]any) map[string]any {
 	m := basePhotoCraftProps()
+	m["timeout_seconds"] = map[string]any{"type": "integer"}
+	m["crop_box"] = map[string]any{"type": "array"}
+	if extra["lut_preset"] != nil {
+		for _, k := range []string{"lut_opacity", "grain_amount", "grain_seed"} {
+			m[k] = map[string]any{"type": "number"}
+		}
+		for _, k := range []string{"color_balance", "curves"} {
+			m[k] = map[string]any{"type": "object"}
+		}
+	}
+	if extra["strength"] != nil {
+		m["highlights"] = map[string]any{"type": "boolean"}
+		m["highlight_intensity"] = map[string]any{"type": "number"}
+	}
+	if extra["anchor_region"] != nil {
+		m["angle_deg"] = map[string]any{"type": "number"}
+	}
 	for k, v := range extra {
 		m[k] = v
 	}
@@ -150,11 +196,11 @@ func PhotoCraftSpec() OperatorSpec {
 			{
 				Name:           "photocraft.document.inspect",
 				Description:    "Synchronously inspect a layered PSD/PSB document revision in a Project.",
-				RequiredFields: []string{"project_id", "source_revision_id"},
+				RequiredFields: []string{"project_id", "source_revision_id", "source_artifact_id"},
 				InputSchema: map[string]any{
 					"type":       "object",
 					"properties": basePhotoCraftProps(),
-					"required":   []string{"project_id", "source_revision_id"},
+					"required":   []string{"project_id", "source_revision_id", "source_artifact_id"},
 				},
 			},
 			{
@@ -170,22 +216,22 @@ func PhotoCraftSpec() OperatorSpec {
 			{
 				Name:           "photocraft.portrait_retouch",
 				Description:    "Non-destructive skin evening + real pores, bounded facial/body warp, and makeup highlights.",
-				RequiredFields: []string{"project_id", "source_revision_id", "idempotency_key"},
+				RequiredFields: []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": mergeProps(map[string]any{
 						"idempotency_key": map[string]any{"type": "string"},
-						"strength":        map[string]any{"type": "string", "enum": []string{"light", "medium"}},
+						"strength":        map[string]any{"type": "string", "enum": []string{"none", "light", "medium"}},
 						"add_pores":       map[string]any{"type": "boolean"},
 						"control_points":  map[string]any{"type": "array"},
 					}),
-					"required": []string{"project_id", "source_revision_id", "idempotency_key"},
+					"required": []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				},
 			},
 			{
 				Name:           "photocraft.color_grade",
 				Description:    "Non-destructive selective color boost (e.g. greener greens with skin protection), .cube LUT, and shot matching.",
-				RequiredFields: []string{"project_id", "source_revision_id", "idempotency_key"},
+				RequiredFields: []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": mergeProps(map[string]any{
@@ -195,13 +241,13 @@ func PhotoCraftSpec() OperatorSpec {
 						"lut_preset":        map[string]any{"type": "string"},
 						"lut_file":          map[string]any{"type": "string"},
 					}),
-					"required": []string{"project_id", "source_revision_id", "idempotency_key"},
+					"required": []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				},
 			},
 			{
 				Name:           "photocraft.apply_sfx_makeup",
 				Description:    "Apply deterministic landmark-anchored scar/cut/blood SFX makeup layers offline.",
-				RequiredFields: []string{"project_id", "source_revision_id", "idempotency_key"},
+				RequiredFields: []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": mergeProps(map[string]any{
@@ -213,13 +259,13 @@ func PhotoCraftSpec() OperatorSpec {
 						"blend":             map[string]any{"type": "string"},
 						"opacity":           map[string]any{"type": "number"},
 					}),
-					"required": []string{"project_id", "source_revision_id", "idempotency_key"},
+					"required": []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				},
 			},
 			{
 				Name:           "photocraft.add_atmosphere",
 				Description:    "Depth-aware foreground/midground smoke or volumetric haze compositing with zero geometric drift.",
-				RequiredFields: []string{"project_id", "source_revision_id", "idempotency_key"},
+				RequiredFields: []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": mergeProps(map[string]any{
@@ -228,36 +274,36 @@ func PhotoCraftSpec() OperatorSpec {
 						"foreground_opacity": map[string]any{"type": "number"},
 						"tint_rgb":           map[string]any{"type": "array"},
 					}),
-					"required": []string{"project_id", "source_revision_id", "idempotency_key"},
+					"required": []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				},
 			},
 			{
 				Name:           "photocraft.composite_patch",
 				Description:    "Seamless feathered ROI patch compositing with strict outside_diff == 0.0 verification.",
-				RequiredFields: []string{"project_id", "source_revision_id", "idempotency_key", "roi_box"},
+				RequiredFields: []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key", "roi_box", "patch_artifact_id"},
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": mergeProps(map[string]any{
 						"idempotency_key":   map[string]any{"type": "string"},
-						"patch_file_id":     map[string]any{"type": "string"},
-						"patch_artifact_id": map[string]any{"type": "string"},
+						"mask_artifact_id":  mediaSchema(),
+						"patch_artifact_id": mediaSchema(),
 						"roi_box":           map[string]any{"type": "array"},
 						"feather_px":        map[string]any{"type": "integer"},
 					}),
-					"required": []string{"project_id", "source_revision_id", "idempotency_key", "roi_box"},
+					"required": []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key", "roi_box", "patch_artifact_id"},
 				},
 			},
 			{
 				Name:           "photocraft.export_review",
 				Description:    "Export flattened PNG and 100% pixel A/B comparison crop from an existing PSD revision.",
-				RequiredFields: []string{"project_id", "source_revision_id", "idempotency_key"},
+				RequiredFields: []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": mergeProps(map[string]any{
 						"idempotency_key": map[string]any{"type": "string"},
 						"crop_box":        map[string]any{"type": "array"},
 					}),
-					"required": []string{"project_id", "source_revision_id", "idempotency_key"},
+					"required": []string{"project_id", "source_revision_id", "source_artifact_id", "idempotency_key"},
 				},
 			},
 		},
@@ -446,19 +492,15 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
-		budgetUsed := 0
-		const maxListPreviewBytes = 1800 << 10
-		for i := range items {
-			populateTaskPreviews(&items[i])
-			items[i].InputPreviewURL = ""
-			if items[i].OutputPreviewURL != "" {
-				if budgetUsed+len(items[i].OutputPreviewURL) <= maxListPreviewBytes {
-					budgetUsed += len(items[i].OutputPreviewURL)
-				} else {
-					items[i].OutputPreviewURL = ""
-				}
+		visible := items[:0]
+		for _, item := range items {
+			if item.UserID != userID {
+				continue
 			}
+			projectTaskReceipt(&item)
+			visible = append(visible, item)
 		}
+		items = visible
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
@@ -488,6 +530,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			}
 			projectID = reqProj
 		}
+		if embeddedMedia(req.Params) {
+			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "fixed artifact IDs required")
+			return
+		}
 		if projectID == "" {
 			projectID = strings.TrimSpace(asString(req.Params["project_id"]))
 		}
@@ -504,11 +550,17 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, st, code, aclErr.Error())
 			return
 		}
-		params := cloneWithoutKeys(req.Params)
+		for _, key := range []string{"source_artifact_id", "input_artifact"} {
+			if value, ok := req.Params[key]; ok && asString(value) != resolvedArt {
+				writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "ambiguous source")
+				return
+			}
+		}
+		params := cloneWithoutKeys(req.Params, "input_artifact")
 		if resolvedRev != "" && asString(params["source_revision_id"]) == "" {
 			params["source_revision_id"] = resolvedRev
 		}
-		if resolvedArt != "" && asString(params["source_artifact_id"]) == "" && asString(params["source_file_id"]) == "" {
+		if resolvedArt != "" && asString(params["source_artifact_id"]) == "" {
 			params["source_artifact_id"] = resolvedArt
 		}
 		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(req.IdempotencyKey), params)
@@ -524,7 +576,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 				rec = updated
 			}
 		}
-		populateTaskPreviews(&rec)
+		projectTaskReceipt(&rec)
 		code := http.StatusCreated
 		if replayed {
 			code = http.StatusOK
@@ -542,11 +594,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
-		if !ok {
+		if !ok || rec.UserID != userID {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
-		populateTaskPreviews(&rec)
+		projectTaskReceipt(&rec)
 		writeJSON(w, http.StatusOK, rec)
 		return
 	}
@@ -624,6 +676,17 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if embeddedMedia(call.Arguments) {
+			writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", "fixed artifact IDs required")
+			return
+		}
+		allowed, _ := matched.InputSchema["properties"].(map[string]any)
+		for field := range call.Arguments {
+			if _, ok := allowed[field]; !ok {
+				writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", "unknown argument")
+				return
+			}
+		}
 		for _, reqField := range matched.RequiredFields {
 			v, ok := call.Arguments[reqField]
 			if !ok || v == nil {
@@ -646,8 +709,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				writeMCPToolError(w, http.StatusInternalServerError, rpc.ID, "INTERNAL_ERROR", err.Error())
 				return
 			}
-			if ok {
-				populateTaskPreviews(&rec)
+			if ok && rec.UserID == userID {
+				if s.ProjectACL != nil {
+					_, _, err := s.verifyAdmission(r.Context(), userID, orgID, rec.ProjectID, asString(rec.Params["source_revision_id"]), "", asString(rec.Params["source_artifact_id"]), true)
+					if err != nil {
+						writeMCPToolError(w, http.StatusForbidden, rpc.ID, "PERMISSION_DENIED", "project access denied")
+						return
+					}
+				}
+				projectTaskReceipt(&rec)
 				payload := buildOperationGetPayload(rec)
 				writeMCPToolResult(w, http.StatusOK, rpc.ID, payload, false)
 				return
@@ -682,6 +752,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		for _, key := range []string{"patch_artifact_id", "mask_artifact_id"} {
+			if value, ok := call.Arguments[key]; ok {
+				if _, _, err := s.verifyAdmission(r.Context(), userID, orgID, projectID, resolvedRev, "", asString(value), true); err != nil {
+					st, code := ErrorCodeOf(err)
+					writeMCPToolError(w, st, rpc.ID, code, err.Error())
+					return
+				}
+			}
+		}
 		if call.Name == "photocraft.document.inspect" {
 			if upstream := strings.TrimSpace(s.UpstreamMCPURL); upstream != "" {
 				s.callAndWriteUpstreamTool(w, r, rpc.ID, upstream, call.Name, call.Arguments)
@@ -830,13 +909,20 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 		}
 	}
 	if s.Store != nil {
-		return s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
+		rec, replay, err := s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
+		if err == nil && replay && rec.UserID != userID {
+			return TaskRecord{}, false, ErrPermissionDenied
+		}
+		return rec, replay, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if idemKey != "" {
 		for _, t := range s.tasks {
 			if t.OrganizationID == orgID && t.ProjectID == projectID && t.IdempotencyKey == idemKey {
+				if t.UserID != userID {
+					return TaskRecord{}, false, ErrPermissionDenied
+				}
 				if t.ParamsDigest != digest {
 					return TaskRecord{}, false, ErrIdempotencyConflict
 				}
@@ -941,6 +1027,9 @@ func (s *Server) effectiveJobTemplateDigest() string {
 }
 
 func (s *Server) verifyAdmission(ctx context.Context, userID, orgID, projectID, revID, srcFileID, srcArtID string, requireProject bool) (string, string, error) {
+	if srcFileID != "" || !fixedMediaID.MatchString(srcArtID) {
+		return "", "", &ControlError{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Message: "fixed artifact ID required"}
+	}
 	if err := validateSourceReferenceToken(srcFileID); err != nil {
 		return "", "", err
 	}
@@ -1112,11 +1201,26 @@ func (s *Server) StepQueue(ctx context.Context) {
 					continue
 				}
 				switch strings.ToLower(asString(upPayload["state"])) {
+				case "retryable":
+					// Re-enter the staged edit using its original idempotency key.
+					// Never launch another runtime job for an upload interruption.
+					if !stopped {
+						tool, args := buildUpstreamToolCall(rec)
+						retry, failed, _, err := s.callUpstreamTool(ctx, upstream, rec.UserID, rec.OrganizationID, "", tool, args)
+						if err == nil && (failed || asString(retry["operation_id"]) != upOpID) {
+							rec.Status = "failed"
+							rec.Result["error_code"] = "EDIT_RECOVERY_FAILED"
+							_ = s.updateTask(ctx, rec)
+							continue
+						}
+					}
 				case "completed", "succeeded":
 					upDone = true
 					if innerRes, ok := upPayload["result"].(map[string]any); ok {
-						for k, v := range innerRes {
-							rec.Result[k] = v
+						for _, k := range []string{"project_id", "new_revision_id", "artifacts", "layers", "metrics", "source_sha256_unchanged"} {
+							if v, ok := innerRes[k]; ok {
+								rec.Result[k] = v
+							}
 						}
 					}
 					if prov, ok := upPayload["provenance"].(map[string]any); ok {
@@ -1139,7 +1243,7 @@ func (s *Server) StepQueue(ctx context.Context) {
 
 		if jobDone && upDone {
 			rec.Status = "succeeded"
-			populateTaskPreviews(&rec)
+			rec.InputPreviewURL, rec.OutputPreviewURL = "", ""
 			_ = s.updateTask(ctx, rec)
 			continue
 		}
@@ -1380,15 +1484,38 @@ func mapTaskStatusToOpState(status string) string {
 	}
 }
 
-func populateTaskPreviews(rec *TaskRecord) {
-	if rec == nil || rec.Result == nil {
-		return
+// Public task reads can include records persisted before fixed version IDs.
+// Copy fields so projecting a response never mutates a stored task.
+func receiptFields(src map[string]any, keys ...string) map[string]any {
+	out := map[string]any{}
+	for _, key := range keys {
+		if v, ok := src[key]; ok && !embeddedMedia(v) {
+			if strings.HasSuffix(key, "artifact_id") && !fixedMediaID.MatchString(asString(v)) {
+				continue
+			}
+			out[key] = v
+		}
 	}
-	if rec.InputPreviewURL == "" {
-		rec.InputPreviewURL = firstNonEmpty(asString(rec.Result["input_preview_url"]), asString(rec.Result["inputPreviewUrl"]))
+	return out
+}
+
+func projectTaskReceipt(rec *TaskRecord) {
+	rec.InputPreviewURL, rec.OutputPreviewURL = "", ""
+	rec.Params = receiptFields(rec.Params, "operation", "tool", "output_format", "source_revision_id", "source_artifact_id", "patch_artifact_id", "mask_artifact_id")
+	raw := rec.Result
+	rec.Result = receiptFields(raw, "project_id", "new_revision_id", "layers", "metrics", "source_sha256_unchanged", "error_code")
+	if prov, ok := raw["provenance"].(map[string]any); ok {
+		rec.Result["provenance"] = receiptFields(prov, "operation_id", "source_project_id", "source_revision_id", "source_artifact_id", "patch_artifact_id", "mask_artifact_id", "source_sha256", "engine_version", "reversibility_max_diff", "psd_tools_parity")
 	}
-	if rec.OutputPreviewURL == "" {
-		rec.OutputPreviewURL = firstNonEmpty(asString(rec.Result["output_preview_url"]), asString(rec.Result["outputPreviewUrl"]))
+	if arts, ok := raw["artifacts"].(map[string]any); ok {
+		files := map[string]any{}
+		for _, slot := range []string{"png", "psd", "comparison_ab"} {
+			file, _ := arts[slot].(map[string]any)
+			if fixedMediaID.MatchString(asString(file["artifact_id"])) {
+				files[slot] = receiptFields(file, "artifact_id", "sha256", "bytes", "mime")
+			}
+		}
+		rec.Result["artifacts"] = files
 	}
 }
 

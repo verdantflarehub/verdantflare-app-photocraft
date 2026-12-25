@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from .config import AppConfig, PUBLIC_TOOLS
+from .models import FIXED_ID
 
 logger = logging.getLogger(__name__)
 SERVICES_PREFIX = "/verdantflare/mcp/services/"
@@ -22,17 +23,16 @@ def build_tool_schemas() -> list[dict[str, Any]]:
     base_source_props = {
         "project_id": {"type": "string"},
         "source_revision_id": {"type": "string"},
-        "source_file_id": {"type": "string"},
-        "source_artifact_id": {"type": "string"},
+        "source_artifact_id": {"type": "string", "pattern": FIXED_ID},
     }
-    return [
+    tools = [
         {
             "name": "photocraft.document.inspect",
             "description": "Synchronously inspect a layered PSD/PSB document revision in a Project.",
             "inputSchema": {
                 "type": "object",
                 "properties": base_source_props,
-                "required": ["project_id", "source_revision_id"],
+                "required": ["project_id", "source_revision_id", "source_artifact_id"],
             },
         },
         {
@@ -56,7 +56,7 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                     "add_pores": {"type": "boolean"},
                     "control_points": {"type": "array"},
                 },
-                "required": ["project_id", "source_revision_id", "idempotency_key"],
+                "required": ["project_id", "source_revision_id", "source_artifact_id", "idempotency_key"],
             },
         },
         {
@@ -72,7 +72,7 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                     "lut_preset": {"type": "string"},
                     "lut_file": {"type": "string"},
                 },
-                "required": ["project_id", "source_revision_id", "idempotency_key"],
+                "required": ["project_id", "source_revision_id", "source_artifact_id", "idempotency_key"],
             },
         },
         {
@@ -90,7 +90,7 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                     "blend": {"type": "string"},
                     "opacity": {"type": "number"},
                 },
-                "required": ["project_id", "source_revision_id", "idempotency_key"],
+                "required": ["project_id", "source_revision_id", "source_artifact_id", "idempotency_key"],
             },
         },
         {
@@ -105,7 +105,7 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                     "foreground_opacity": {"type": "number"},
                     "tint_rgb": {"type": "array"},
                 },
-                "required": ["project_id", "source_revision_id", "idempotency_key"],
+                "required": ["project_id", "source_revision_id", "source_artifact_id", "idempotency_key"],
             },
         },
         {
@@ -116,12 +116,12 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                 "properties": {
                     **base_source_props,
                     "idempotency_key": {"type": "string"},
-                    "patch_file_id": {"type": "string"},
-                    "patch_artifact_id": {"type": "string"},
+                    "mask_artifact_id": {"type": "string", "pattern": FIXED_ID},
+                    "patch_artifact_id": {"type": "string", "pattern": FIXED_ID},
                     "roi_box": {"type": "array"},
                     "feather_px": {"type": "integer"},
                 },
-                "required": ["project_id", "source_revision_id", "idempotency_key", "roi_box"],
+                "required": ["project_id", "source_revision_id", "source_artifact_id", "idempotency_key", "roi_box", "patch_artifact_id"],
             },
         },
         {
@@ -134,10 +134,26 @@ def build_tool_schemas() -> list[dict[str, Any]]:
                     "idempotency_key": {"type": "string"},
                     "crop_box": {"type": "array"},
                 },
-                "required": ["project_id", "source_revision_id", "idempotency_key"],
+                "required": ["project_id", "source_revision_id", "source_artifact_id", "idempotency_key"],
             },
         },
     ]
+    for tool in tools:
+        schema = tool["inputSchema"]
+        schema["additionalProperties"] = False
+        props = schema["properties"]
+        if "idempotency_key" in props:
+            props.update(timeout_seconds={"type": "integer"}, crop_box={"type": "array"})
+        if "strength" in props:
+            props["strength"]["enum"].append("none")
+            props.update(highlights={"type": "boolean"}, highlight_intensity={"type": "number"})
+        if "lut_preset" in props:
+            props.update(color_balance={"type": "object"}, curves={"type": "object"},
+                         grain_amount={"type": "number"}, grain_seed={"type": "integer"},
+                         lut_opacity={"type": "number"})
+        if "anchor_region" in props:
+            props["angle_deg"] = {"type": "number"}
+    return tools
 
 
 def build_etcd_registration(config: AppConfig, installation_id: str = "") -> dict[str, Any]:

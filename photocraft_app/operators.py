@@ -624,6 +624,7 @@ def composite_roi_patch_layer(
     roi_box: tuple[int, int, int, int],
     feather_px: int,
     out_dir: Path,
+    *, mask_path: Path | None = None,
 ) -> dict[str, Any]:
     """Place a high-res ROI patch onto a full-canvas RGBA layer with soft feathering and zero outside bleed."""
     base = Image.open(src_path).convert("RGB")
@@ -635,6 +636,9 @@ def composite_roi_patch_layer(
     rw, rh = x2 - x1, y2 - y1
     patch_resized = np.asarray(Image.open(patch_path).convert("RGB").resize((rw, rh), Image.Resampling.LANCZOS))
     mask = np.ones((rh, rw), dtype=np.float32)
+    if mask_path is not None:
+        with Image.open(mask_path) as matte:
+            mask *= np.asarray(matte.convert("L"), dtype=np.float32) / 255.0
     f = max(1, min(feather_px, rw // 4, rh // 4))
     ramp = np.linspace(0.0, 1.0, f, dtype=np.float32)
     mask[:f, :] *= ramp[:, None]

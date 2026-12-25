@@ -51,8 +51,8 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.project_client.grant("org-a", "user-ro", "proj-1", read=True, write=False)
         self.sample_img = _make_sample_png(self.root / "sample.png")
         self.patch_img = _make_sample_png(self.root / "patch.png", (128, 128), (190, 150, 130))
-        self.project_client.register_asset("proj-1", "rev-0", "file-1", self.sample_img)
-        self.project_client.register_asset("proj-1", "rev-0", "patch-1", self.patch_img)
+        self.project_client.register_asset("proj-1", "rev-0", "vfa1_00000000-0000-7000-8000-000000000001", self.sample_img)
+        self.project_client.register_asset("proj-1", "rev-0", "vfa1_00000000-0000-7000-8000-000000000004", self.patch_img)
 
         self.app = create_app(
             config=self.cfg,
@@ -114,6 +114,24 @@ class PhotoCraftAppTests(unittest.TestCase):
         self.assertEqual(r_bad.json()["result"]["error"]["code"], "TOOL_NOT_FOUND")
         self.assertEqual(r_bad.json()["result"]["error"]["http_status"], 404)
 
+    def test_fixed_inputs_do_not_accept_embedded_media_or_legacy_paths(self):
+        args = dict(project_id="proj-1", source_revision_id="rev-0", idempotency_key="guard",
+                    source_artifact_id="vfa1_00000000-0000-7000-8000-000000000001")
+        for change in ({"source_file_id": "file-1"}, {"source_artifact_id": "old-id"},
+                       {"content_base64": "body"}, {"curves": {"data_url": "data:image/png;base64,body"}}):
+            result = self._rpc("tools/call", {"name": "photocraft.color_grade", "arguments": args | change})
+            self.assertTrue(result.json()["result"]["isError"])
+        self.assertFalse(self.project_client.commits)
+
+    def test_mask_only_affects_the_declared_region(self):
+        from photocraft_app.operators import composite_roi_patch_layer
+        mask = self.root / "mask.png"
+        Image.new("L", (128, 128), 0).save(mask)
+        result = composite_roi_patch_layer(self.sample_img, self.patch_img, (16, 16, 144, 144), 4, self.root,
+                                           mask_path=mask)
+        with Image.open(result["patch_layer"]) as layer:
+            self.assertIsNone(layer.getchannel("A").getbbox())
+
     def test_02_auth_and_source_reference_guardrails(self) -> None:
         self.assertEqual(self._rpc("tools/list", headers={}).status_code, 401)
         bad_h = dict(self.headers, Authorization="Bearer wrong")
@@ -126,7 +144,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "https://evil.example/a.png",
+                    "source_artifact_id": "https://evil.example/a.png",
                     "idempotency_key": "k-url",
                 },
             },
@@ -144,8 +162,8 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
-                    "patch_file_id": "patch-1",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
+                    "patch_artifact_id": "vfa1_00000000-0000-7000-8000-000000000004",
                     "roi_box": [200, 200, 100, 100],
                     "idempotency_key": "k-bad-roi",
                 },
@@ -176,7 +194,7 @@ class PhotoCraftAppTests(unittest.TestCase):
 
     def test_04_oversized_4k_rejected_before_queue(self) -> None:
         big_path = _make_sample_png(self.root / "big.png", (4000, 2200))
-        self.project_client.register_asset("proj-1", "rev-big", "file-big", big_path)
+        self.project_client.register_asset("proj-1", "rev-big", "vfa1_00000000-0000-7000-8000-000000000003", big_path)
         r = self._rpc(
             "tools/call",
             {
@@ -184,7 +202,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-big",
-                    "source_file_id": "file-big",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000003",
                     "idempotency_key": "k-big",
                 },
             },
@@ -199,7 +217,7 @@ class PhotoCraftAppTests(unittest.TestCase):
         args = {
             "project_id": "proj-1",
             "source_revision_id": "rev-0",
-            "source_file_id": "file-1",
+            "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
             "idempotency_key": "k-grade-1",
             "greens_saturation": 35,
             "greens_lightness": 5,
@@ -276,7 +294,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
                     "idempotency_key": "k-retouch-1",
                     "strength": "medium",
                     "add_pores": True,
@@ -298,8 +316,8 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
-                    "patch_file_id": "patch-1",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
+                    "patch_artifact_id": "vfa1_00000000-0000-7000-8000-000000000004",
                     "roi_box": [64, 64, 192, 192],
                     "feather_px": 16,
                     "idempotency_key": "k-roi-1",
@@ -324,7 +342,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
                     "idempotency_key": "k-conflict-1",
                 },
             },
@@ -338,7 +356,7 @@ class PhotoCraftAppTests(unittest.TestCase):
         # Submit 2 concurrent tasks on separate projects -> verify serial non-overlapping intervals AND both completed
         self.project_client.heads["proj-1"] = "rev-0"
         self.project_client.grant("org-a", "user-1", "proj-2", read=True, write=True)
-        self.project_client.register_asset("proj-2", "rev-0", "file-2", self.sample_img)
+        self.project_client.register_asset("proj-2", "rev-0", "vfa1_00000000-0000-7000-8000-000000000002", self.sample_img)
         r1 = self._rpc(
             "tools/call",
             {
@@ -346,7 +364,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
                     "idempotency_key": "k-serial-1",
                 },
             },
@@ -358,7 +376,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-2",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-2",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000002",
                     "idempotency_key": "k-serial-2",
                 },
             },
@@ -382,7 +400,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
                     "idempotency_key": "k-sfx-1",
                     "anchor_region": "cheek",
                     "normalized_length": 0.25,
@@ -404,7 +422,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 "arguments": {
                     "project_id": "proj-1",
                     "source_revision_id": "rev-0",
-                    "source_file_id": "file-1",
+                    "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001",
                     "idempotency_key": "k-atmo-1",
                     "midground_opacity": 0.5,
                     "foreground_opacity": 0.2,

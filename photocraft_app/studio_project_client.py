@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import mimetypes
-import os
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -13,17 +12,9 @@ from urllib.parse import urlencode
 
 import httpx
 
+from .edit_journal import EditJournal
 from .models import IdentityContext, PhotoCraftError, SourceRef
-from .project_client import CommittedRevision, PulledArtifact
-
-
-def _uuid7_str() -> str:
-    """Generate RFC 9562 UUIDv7 string using stdlib only."""
-    ts_ms = int(time.time() * 1000) & ((1 << 48) - 1)
-    rand_a = int.from_bytes(os.urandom(2), "big") & 0x0FFF
-    rand_b = int.from_bytes(os.urandom(8), "big") & ((1 << 62) - 1)
-    val = (ts_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
-    return str(uuid.UUID(int=val))
+from .project_client import CommittedRevision, PulledArtifact, _uuid7_str
 
 
 def _guess_mime(path: Path) -> str:
@@ -54,7 +45,9 @@ class StudioProjectClient:
         artifact_token: str = "",
         verify_tls: bool = False,
         timeout_seconds: float = 60.0,
+        journal_path: Path | None = None,
     ):
+        self.journal = EditJournal(journal_path) if journal_path else None
         self.project_url = project_url.rstrip("/")
         self.artifact_url = artifact_url.rstrip("/")
         self.internal_token = internal_token
@@ -77,213 +70,208 @@ class StudioProjectClient:
             h["Authorization"] = f"Bearer {token}"
         return h
 
+    def _send(self, client, identity, method, path, *, project=False, body=None, data=None):
+        origin = self.project_url if project else self.artifact_url
+        headers = self._headers(identity, service="project" if project else "artifact")
+        headers["Accept-Encoding"] = "identity"
+        if data is not None:
+            headers["Content-Type"] = "application/octet-stream"
+        try:
+            response = client.request(method, origin + path, headers=headers, json=body, content=data)
+        except httpx.TransportError as exc:
+            raise PhotoCraftError("TRANSFER_INTERRUPTED", "Upstream response unavailable", 503) from exc
+        if response.status_code in (401, 403):
+            raise PhotoCraftError("PERMISSION_DENIED", "Access denied", 403)
+        return response
+
+    @staticmethod
+    def _json(response):
+        if not response.is_success:
+            raise PhotoCraftError("UPSTREAM_ERROR", "Upstream request failed", 502)
+        try:
+            value = response.json()
+        except ValueError:
+            value = None
+        if not isinstance(value, dict):
+            raise PhotoCraftError("INVALID_RECEIPT", "Invalid upstream response", 502)
+        return value
+
+    def _project(self, client, identity, action, args):
+        return self._send(client, identity, "POST", "/internal/v1/project/" + action, project=True, body=args)
+
+    def _open(self, client, identity, project, revision, write):
+        args = {"project_id": project}
+        if revision:
+            args["revision_id"] = revision
+        if write:
+            args["require_write"] = True
+        opened = self._json(self._project(client, identity, "open", args))
+        if opened.get("project_id") != project or (revision and opened.get("revision_id") != revision):
+            raise PhotoCraftError("REVISION_MISMATCH", "Project revision mismatch", 409)
+        if write and opened.get("can_write") is not True:
+            raise PhotoCraftError("PERMISSION_DENIED", "Project is read-only", 403)
+        return opened
+
+    @staticmethod
+    def _reference(opened, fixed):
+        matches = [f["content_ref"] for f in opened["manifest"]["files"] if f.get("content_ref")
+                   and "vfa1_" + f["content_ref"].get("version_id", "") == fixed]
+        if not matches or any(ref != matches[0] for ref in matches):
+            raise PhotoCraftError("ASSET_NOT_FOUND", "Expected a unique fixed project version", 404)
+        return _content_ref(matches[0])
+
+    def _metadata(self, client, identity, opened, fixed):
+        ref = self._reference(opened, fixed)
+        query = urlencode(dict(store_id=ref["store_id"], artifact_id=ref["artifact_id"],
+                               project_id=opened["project_id"], project_revision_id=opened["revision_id"]))
+        path = "/v2/artifacts/" + ref["version_id"]
+        metadata = self._json(self._send(client, identity, "GET", path + "?" + query))
+        if _content_ref(metadata) != ref or not metadata.get("sha256"):
+            raise PhotoCraftError("SOURCE_INTEGRITY_FAILED", "Source version mismatch", 502)
+        return metadata, path + "/content?" + query
+
+    def authorize(self, identity, project, revision, write=False):
+        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
+            self._open(client, identity, project, revision, write)
+
+    def staged(self, identity, project, operation):
+        return self.journal and self.journal.batch(self.journal.key(identity, project, operation)) is not None
+
     def pull_source(self, identity: IdentityContext, ref: SourceRef, dest_path: Path) -> PulledArtifact:
         ref.validate()
-        req_id = _uuid7_str()
-        proj_headers = self._headers(identity, service="project", request_id=req_id)
-        art_headers = self._headers(identity, service="artifact", request_id=req_id)
-
-        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds) as client:
-            # 1. Open project snapshot via app-project /internal/v1/project/open
-            # Note: app-project strictjson rejects explicit false/empty omitempty fields.
-            open_payload: dict[str, Any] = {"project_id": ref.project_id}
-            if ref.source_revision_id:
-                open_payload["revision_id"] = ref.source_revision_id
-            open_resp = client.post(
-                f"{self.project_url}/internal/v1/project/open",
-                headers={**proj_headers, "Content-Type": "application/json", "Accept-Encoding": "identity"},
-                json=open_payload,
-            )
-            if open_resp.status_code in (401, 403):
-                raise PhotoCraftError("PERMISSION_DENIED", "Read permission denied for target project", 403)
-            if open_resp.status_code == 404:
-                raise PhotoCraftError("ASSET_NOT_FOUND", "Target project not found", 404)
-            if open_resp.status_code >= 400:
-                raise PhotoCraftError("PROJECT_OPEN_FAILED", f"Project open failed ({open_resp.status_code})", 502)
-
-            snap = open_resp.json()
-            manifest = snap.get("manifest") or {}
-            files = manifest.get("files") or []
-            matched: dict[str, Any] | None = None
-            for f in files:
-                if ref.source_file_id and (f.get("file_id") == ref.source_file_id or f.get("path") == ref.source_file_id):
-                    matched = f
-                    break
-                content = f.get("content_ref") or f.get("content") or {}
-                if ref.source_artifact_id and content.get("artifact_id") == ref.source_artifact_id:
-                    matched = f
-                    break
-            if matched is None:
-                raise PhotoCraftError("ASSET_NOT_FOUND", "Referenced project file or artifact not found in manifest", 404)
-
-            content_ref = matched.get("content_ref") or matched.get("content") or {}
-            store_id = str(content_ref.get("store_id") or "")
-            art_id = str(content_ref.get("artifact_id") or "")
-            ver_id = str(content_ref.get("version_id") or "")
-            if not (store_id and art_id and ver_id):
-                raise PhotoCraftError("ASSET_NOT_FOUND", "Project file missing content_ref", 404)
-
-            # 2. Fetch metadata & download immutable bytes from Artifact v2
-            q = urlencode({"store_id": store_id, "artifact_id": art_id})
-            meta_resp = client.get(f"{self.artifact_url}/v2/artifacts/{ver_id}?{q}", headers=art_headers)
-            expected_sha = ""
-            if meta_resp.status_code == 200:
-                expected_sha = str(meta_resp.json().get("sha256", "")).lower().removeprefix("sha256:")
-
-            dl_resp = client.get(f"{self.artifact_url}/v2/artifacts/{ver_id}/content?{q}", headers=art_headers)
-            if dl_resp.status_code in (401, 403):
-                raise PhotoCraftError("PERMISSION_DENIED", "Artifact read permission denied", 403)
-            if dl_resp.status_code >= 400:
-                raise PhotoCraftError("ARTIFACT_DOWNLOAD_FAILED", f"Artifact download failed ({dl_resp.status_code})", 502)
-
-            raw = dl_resp.content
-            actual_sha = hashlib.sha256(raw).hexdigest()
-            if expected_sha and actual_sha != expected_sha:
-                raise PhotoCraftError("SOURCE_INTEGRITY_FAILED", "Downloaded artifact SHA-256 mismatch", 502)
-
+        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
+            opened = self._open(client, identity, ref.project_id, ref.source_revision_id, False)
+            meta, path = self._metadata(client, identity, opened, ref.source_artifact_id)
+            response = self._send(client, identity, "GET", path)
+            raw = response.content
+            sha = hashlib.sha256(raw).hexdigest()
+            if not response.is_success or sha != meta["sha256"] or len(raw) != meta.get("size"):
+                raise PhotoCraftError("SOURCE_INTEGRITY_FAILED", "Source bytes mismatch", 502)
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             dest_path.write_bytes(raw)
-            return PulledArtifact(
-                local_path=dest_path,
-                sha256=actual_sha,
-                size_bytes=len(raw),
-                revision_id=str(snap.get("revision_id") or ref.source_revision_id),
-                artifact_id=art_id,
-            )
+            return PulledArtifact(dest_path, sha, len(raw), ref.source_revision_id, ref.source_artifact_id)
 
-    def commit_outputs(
-        self,
-        identity: IdentityContext,
-        project_id: str,
-        expected_revision_id: str,
-        commit_id: str,
-        outputs: dict[str, Path],
-        provenance: dict[str, Any],
-    ) -> CommittedRevision:
-        req_id = _uuid7_str()
-        proj_headers = self._headers(identity, service="project", request_id=req_id)
-        art_headers = self._headers(identity, service="artifact", request_id=req_id)
-        stored: dict[str, dict[str, Any]] = {}
-        upsert_files: list[dict[str, Any]] = []
-        op_tag = str(provenance.get("operation_id") or commit_id)[:24]
+    def _upload(self, client, identity, key, project, slot, spec, record):
+        source = {"kind": "user_edit", "project_id": project}
+        declaration = dict(source=source, sha256=spec["sha256"], size=spec["bytes"], mime=spec["mime"])
+        if record["upload"]:
+            upload = json.loads(record["upload"])
+        else:
+            prepared = self._json(self._send(client, identity, "POST", "/v2/artifacts/uploads",
+                                             body=dict(declaration, write_id=record["write_id"])))
+            upload = {k: _id(prepared.get(k)) for k in ("upload_id", "artifact_id", "version_id")}
+            self.journal.record(key, slot, upload=upload)
+        path = "/v2/artifacts/uploads/" + upload["upload_id"]
+        # A lost PUT or commit reply must be probed before sending any more bytes.
+        response = self._send(client, identity, "POST", path + "/commit")
+        if response.status_code == 409 and _error_code(response) == "CONTENT_NOT_READY":
+            raw = self.journal.content(key, slot, spec["sha256"])
+            self._json(self._send(client, identity, "PUT", path + "/content", data=raw))
+            response = self._send(client, identity, "POST", path + "/commit")
+        version = self._json(response)
+        ref = _content_ref(version)
+        expected = dict(declaration, organization_id=identity.organization_id, created_by=identity.user_id,
+                        artifact_id=upload["artifact_id"], version_id=upload["version_id"])
+        if any(version.get(k) != v for k, v in expected.items()):
+            raise PhotoCraftError("INVALID_RECEIPT", "Artifact receipt mismatch", 502)
+        return ref
 
-        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds) as client:
-            for name, path in outputs.items():
-                raw = path.read_bytes()
-                sha = hashlib.sha256(raw).hexdigest()
-                mime = _guess_mime(path)
-                write_id = _uuid7_str()
+    def commit_outputs(self, identity, project_id, expected_revision_id, commit_id, outputs, provenance,
+                       *, metadata=None) -> CommittedRevision:
+        if not self.journal:
+            raise PhotoCraftError("STORAGE_UNAVAILABLE", "Durable edit journal required", 503)
+        key = self.journal.key(identity, project_id, commit_id)
+        slots = {}
+        for name, path in outputs.items():
+            with path.open("rb") as stream:
+                sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            slots[name] = dict(filename=path.name, sha256=sha, bytes=path.stat().st_size, mime=_guess_mime(path))
+            if name == "png" and sha == provenance.get("source_sha256"):
+                slots[name]["reuse"] = provenance["source_artifact_id"]
+        request = dict(project_id=project_id, revision=expected_revision_id, slots=slots, provenance=provenance)
+        self.journal.stage(key, request, commit_id if _is_uuid7(commit_id) else _uuid7_str(),
+                           outputs, metadata or {}, _uuid7_str)
+        return self._finish(identity, key, self.journal.batch(key))
 
-                # Step 1: Prepare Artifact v2 upload
-                prep = client.post(
-                    f"{self.artifact_url}/v2/artifacts/uploads",
-                    headers={**art_headers, "Content-Type": "application/json"},
-                    json={
-                        "write_id": write_id,
-                        "source": {"kind": "user_edit", "project_id": project_id},
-                        "sha256": sha,
-                        "size": len(raw),
-                        "mime": mime,
-                    },
-                )
-                if prep.status_code in (401, 403):
-                    raise PhotoCraftError("PERMISSION_DENIED", "Artifact upload prepare denied", 403)
-                if prep.status_code >= 400:
-                    raise PhotoCraftError("ARTIFACT_WRITE_FAILED", f"Artifact prepare failed ({prep.status_code}): {prep.text[:200]}", 502)
-                prep_data = prep.json()
-                upload_id = str(prep_data["upload_id"])
+    def resume(self, identity, project, commit_id):
+        key = self.journal.key(identity, project, commit_id)
+        batch = self.journal.batch(key)
+        if not batch:
+            return None
+        committed = self._finish(identity, key, batch)
+        return committed, batch["metadata"], batch["request"]["provenance"]
 
-                # Step 2: PUT raw content
-                put_resp = client.put(
-                    f"{self.artifact_url}/v2/artifacts/uploads/{upload_id}/content",
-                    headers={**art_headers, "Content-Type": "application/octet-stream"},
-                    content=raw,
-                )
-                if put_resp.status_code >= 400:
-                    raise PhotoCraftError("ARTIFACT_WRITE_FAILED", f"Artifact content put failed ({put_resp.status_code})", 502)
+    def _finish(self, identity, key, batch):
+        request = batch["request"]
+        project, revision = request["project_id"], request["revision"]
+        commit_id = batch["commit_id"]
+        stored, files = {}, []
+        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
+            opened = self._open(client, identity, project, revision, True)
+            for name, record in batch["outputs"].items():
+                spec = request["slots"][name]
+                if record["receipt"]:
+                    ref = json.loads(record["receipt"])
+                else:
+                    if spec.get("reuse"):
+                        meta, _ = self._metadata(client, identity, opened, spec["reuse"])
+                        if (meta["sha256"], meta["size"], meta["mime"]) != (spec["sha256"], spec["bytes"], spec["mime"]):
+                            raise PhotoCraftError("SOURCE_INTEGRITY_FAILED", "Unchanged source mismatch", 502)
+                        ref = _content_ref(meta)
+                    else:
+                        ref = self._upload(client, identity, key, project, name, spec, record)
+                    self.journal.record(key, name, receipt=ref)
+                stored[name] = {k: spec[k] for k in ("filename", "sha256", "bytes", "mime")}
+                stored[name]["artifact_id"] = "vfa1_" + ref["version_id"]
+                files.append(dict(path=f"photocraft/{commit_id}/{spec['filename']}", role="asset", content_ref=ref))
 
-                # Step 3: Commit upload
-                c_resp = client.post(
-                    f"{self.artifact_url}/v2/artifacts/uploads/{upload_id}/commit",
-                    headers={**art_headers, "Content-Type": "application/json"},
-                )
-                if c_resp.status_code >= 400:
-                    raise PhotoCraftError("ARTIFACT_WRITE_FAILED", f"Artifact upload commit failed ({c_resp.status_code})", 502)
-                ver = c_resp.json()
-                cref = {
-                    "store_id": str(ver["store_id"]),
-                    "artifact_id": str(ver["artifact_id"]),
-                    "version_id": str(ver["version_id"]),
-                }
-                stored[name] = {
-                    "store_id": cref["store_id"],
-                    "artifact_id": cref["artifact_id"],
-                    "version_id": cref["version_id"],
-                    "filename": path.name,
-                    "sha256": sha,
-                    "bytes": len(raw),
-                    "mime": mime,
-                }
-                role = "document" if path.suffix.lower() == ".json" else "asset"
-                upsert_files.append(
-                    {
-                        "path": f"photocraft/{op_tag}/{path.name}",
-                        "role": role,
-                        "content_ref": cref,
-                    }
-                )
+            if batch["revision_id"]:
+                return CommittedRevision(project, batch["revision_id"], stored)
+            args = dict(project_id=project, commit_id=commit_id)
+            response = self._project(client, identity, "commit_status", args)
+            status = {"state": "absent"} if response.status_code == 404 and _error_code(response) == "NOT_FOUND" else self._json(response)
+            if status.get("state") == "committed":
+                result = status["result"]
+            elif status.get("state") in ("absent", "preparing", "prepared"):
+                response = self._project(client, identity, "commit",
+                                         dict(args, expected_revision_id=revision, changes={"upsert_files": files}))
+                if response.status_code == 409:
+                    raise PhotoCraftError("REVISION_CONFLICT", "Expected revision changed", 409)
+                result = self._json(response)
+            else:
+                raise PhotoCraftError("REVISION_CONFLICT", "Commit did not complete", 409)
+            if result.get("project_id") != project:
+                raise PhotoCraftError("INVALID_RECEIPT", "Project mismatch", 502)
+            for file in files:
+                matches = [f for f in result["manifest"]["files"] if f["path"] == file["path"]]
+                if len(matches) != 1 or any(matches[0].get(k) != v for k, v in file.items()):
+                    raise PhotoCraftError("INVALID_RECEIPT", "Committed file mismatch", 502)
+            new_revision = _id(result.get("revision_id"))
+            self.journal.finish(key, new_revision)
+            return CommittedRevision(project, new_revision, stored)
 
-            # Step 4: Commit new revision via app-project /internal/v1/project/commit
-            # Retry CAS head revision up to 3 times when concurrent queued tasks append disjoint photocraft/<op_tag>/* outputs.
-            target_rev = expected_revision_id
-            commit_resp = None
-            for attempt in range(3):
-                commit_uuid = commit_id if (_is_uuid7(commit_id) and attempt == 0) else _uuid7_str()
-                commit_body = {
-                    "project_id": project_id,
-                    "expected_revision_id": target_rev,
-                    "commit_id": commit_uuid,
-                    "changes": {"upsert_files": upsert_files},
-                }
-                commit_resp = client.post(
-                    f"{self.project_url}/internal/v1/project/commit",
-                    headers={**proj_headers, "Content-Type": "application/json", "Accept": "application/json"},
-                    json=commit_body,
-                )
-                if commit_resp.status_code != 409 or attempt == 2:
-                    break
-                head_resp = client.post(
-                    f"{self.project_url}/internal/v1/project/open",
-                    headers={**proj_headers, "Content-Type": "application/json", "Accept-Encoding": "identity"},
-                    json={"project_id": project_id},
-                )
-                if head_resp.status_code != 200:
-                    break
-                latest_rev = str(head_resp.json().get("revision_id") or "").strip()
-                if not latest_rev or latest_rev == target_rev:
-                    break
-                target_rev = latest_rev
 
-            assert commit_resp is not None
-            if commit_resp.status_code in (401, 403):
-                raise PhotoCraftError("PERMISSION_DENIED", "Project write permission denied", 403)
-            if commit_resp.status_code == 409:
-                raise PhotoCraftError("REVISION_CONFLICT", "Expected revision conflict on project commit", 409)
-            if commit_resp.status_code >= 400:
-                raise PhotoCraftError("PROJECT_COMMIT_FAILED", f"Project commit failed ({commit_resp.status_code}): {commit_resp.text[:200]}", 502)
+def _error_code(response):
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("code") if isinstance(body, dict) else None
 
-            cdata = commit_resp.json()
-            new_rev = str(cdata.get("revision_id") or cdata.get("head_revision_id") or "")
-            return CommittedRevision(
-                project_id=project_id,
-                revision_id=new_rev,
-                artifacts=stored,
-            )
+
+def _id(value):
+    if not isinstance(value, str) or not _is_uuid7(value):
+        raise PhotoCraftError("INVALID_RECEIPT", "Invalid upstream identifier", 502)
+    return value
+
+
+def _content_ref(value):
+    return {k: _id(value.get(k)) for k in ("store_id", "artifact_id", "version_id")}
 
 
 def _is_uuid7(val: str) -> bool:
     try:
         u = uuid.UUID(val)
-        return u.version == 7
+        return u.version == 7 and str(u) == val
     except Exception:
         return False

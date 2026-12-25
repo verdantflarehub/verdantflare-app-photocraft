@@ -205,7 +205,7 @@ func TestPostgresLedgerReinstallRecoveryEtcdAndStudioBundleParity(t *testing.T) 
 			srv1.StudioToken = "studio-secret-token-0123456789abcdef0123456789"
 
 			// Submit task into PG ledger before default remove
-			uiPayload := `{"projectId":"prj-s9","idempotencyKey":"s9-key-1","sourceArtifactId":"art-s9","params":{"source_artifact_id":"art-s9","prompt":"s9"}}`
+			uiPayload := `{"projectId":"prj-s9","idempotencyKey":"s9-key-1","sourceArtifactId":"vfa1_00000000-0000-7000-8000-000000000001","params":{"source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001","prompt":"s9"}}`
 			reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(uiPayload))
 			reqCreate.Header.Set("X-User-Id", "u1")
 			reqCreate.Header.Set("X-Organization-Id", "org-s9")
@@ -487,7 +487,7 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write([]byte(`{"revision_id":"rev-xie-1","manifest":{"files":[{"file_id":"file-xie","path":"xie/portrait.png","content_ref":{"store_id":"s1","artifact_id":"art-xie-1","version_id":"v1"}}]}}`))
+		_, _ = w.Write([]byte(`{"project_id":"prj-xie","revision_id":"rev-xie-1","manifest":{"files":[{"file_id":"file-xie","path":"xie/portrait.png","content_ref":{"store_id":"s1","artifact_id":"art-xie-1","version_id":"00000000-0000-7000-8000-000000000001"}}]}}`))
 	}))
 	defer projSrv.Close()
 
@@ -495,6 +495,7 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 	var upMu sync.Mutex
 	upSeq := 0
 	upOps := map[string]map[string]any{}
+	retryOnce, replayed := false, false
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rpc struct {
 			ID     any `json:"id"`
@@ -509,8 +510,17 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 		if rpc.Params.Name == "photocraft.operation.get" {
 			opID, _ := rpc.Params.Arguments["operation_id"].(string)
 			doc := upOps[opID]
+			if retryOnce {
+				retryOnce = false
+				doc = map[string]any{"operation_id": opID, "state": "retryable"}
+			}
 			raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"structuredContent": doc, "isError": false}})
 			_, _ = w.Write(raw)
+			return
+		}
+		if upSeq == 1 && rpc.Params.Arguments["idempotency_key"] == "k-c1" {
+			replayed = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"operation_id": "op_test_1", "state": "running"}})
 			return
 		}
 		upSeq++
@@ -522,7 +532,7 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 			"result": map[string]any{
 				"project_id":         "prj-xie",
 				"new_revision_id":    revID,
-				"artifacts":          map[string]any{"png": map[string]any{"artifact_id": "art-out-" + string(rune('0'+upSeq))}},
+				"artifacts":          map[string]any{"png": map[string]any{"artifact_id": "vfa1_00000000-0000-7000-8000-000000000002"}},
 				"input_preview_url":  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
 				"output_preview_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
 			},
@@ -544,7 +554,7 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 	srv.UpstreamMCPToken = "int-tok"
 
 	// 1. Unauthorized org & nonexistent project rejected BEFORE inserting any PG row!
-	badCall := `{"jsonrpc":"2.0","id":"acl-1","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-acl-1"}}}`
+	badCall := `{"jsonrpc":"2.0","id":"acl-1","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001","idempotency_key":"k-acl-1"}}}`
 	reqDeny := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(badCall))
 	reqDeny.Header.Set("X-User-Id", "u1")
 	reqDeny.Header.Set("X-Organization-Id", "org-wrong")
@@ -558,8 +568,8 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 	}
 
 	// 2. Submit 2 concurrent tasks (> maxConcurrency=1): Task 1 runs, Task 2 hits 409 CONCURRENCY_EXCEEDED and stays queued!
-	call1 := `{"jsonrpc":"2.0","id":"c-1","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-c1"}}}`
-	call2 := `{"jsonrpc":"2.0","id":"c-2","method":"tools/call","params":{"name":"photocraft.color_grade","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-c2"}}}`
+	call1 := `{"jsonrpc":"2.0","id":"c-1","method":"tools/call","params":{"name":"photocraft.portrait_retouch","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001","idempotency_key":"k-c1"}}}`
+	call2 := `{"jsonrpc":"2.0","id":"c-2","method":"tools/call","params":{"name":"photocraft.color_grade","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001","idempotency_key":"k-c2"}}}`
 	submitMCP := func(body string) map[string]any {
 		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
 		req.Header.Set("X-User-Id", "u1")
@@ -588,7 +598,17 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 		t.Fatalf("expected task2 to stay queued on 409 CONCURRENCY_EXCEEDED, got status=%v rejects=%d", sc2["status"], rt.concurrRejects)
 	}
 
-	// 3. Complete Job 1 -> StepQueue marks Task 1 succeeded (with Split Slider preview URLs) and auto-dispatches Task 2!
+	// A retryable upstream commit must reuse the same key and operation, without a second job.
+	upMu.Lock()
+	retryOnce = true
+	upMu.Unlock()
+	srv.StepQueue(context.Background())
+	upMu.Lock()
+	if !replayed || upSeq != 1 {
+		t.Errorf("expected one upstream edit and one resume, got %d edits", upSeq)
+	}
+	upMu.Unlock()
+	// 3. Complete Job 1 and dispatch Task 2 without forwarding inline previews.
 	rt.markJobSucceeded(deterministicJobName("photocraft", task1ID))
 	srv.StepQueue(context.Background())
 
@@ -599,8 +619,8 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 	srv.ServeHTTP(wGet1, reqGet1)
 	var rec1 TaskRecord
 	_ = json.Unmarshal(wGet1.Body.Bytes(), &rec1)
-	if rec1.Status != "succeeded" || !strings.HasPrefix(rec1.InputPreviewURL, "data:image/") || !strings.HasPrefix(rec1.OutputPreviewURL, "data:image/") {
-		t.Fatalf("task1 expected succeeded with preview data URLs, got %+v", rec1)
+	if rec1.Status != "succeeded" || rec1.InputPreviewURL != "" || rec1.OutputPreviewURL != "" || strings.Contains(wGet1.Body.String(), "data:image/") {
+		t.Fatalf("task1 expected success without inline previews, got %+v", rec1)
 	}
 
 	rec2Mid, _, _ := srv.getTask(context.Background(), "org-ok", task2ID)
@@ -609,7 +629,7 @@ func TestPhotoCraftACLQueueConcurrencySplitSliderAndD2StopDrain(t *testing.T) {
 	}
 
 	// 4. Test D2 stop drain: enqueue Task 3 (stays queued behind Task 2), then stop app -> Task 3 immediately fails APP_STOPPED, while running Task 2 completes!
-	call3 := `{"jsonrpc":"2.0","id":"c-3","method":"tools/call","params":{"name":"photocraft.export_review","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_file_id":"file-xie","idempotency_key":"k-c3"}}}`
+	call3 := `{"jsonrpc":"2.0","id":"c-3","method":"tools/call","params":{"name":"photocraft.export_review","arguments":{"project_id":"prj-xie","source_revision_id":"rev-xie-1","source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001","idempotency_key":"k-c3"}}}`
 	sc3 := submitMCP(call3)
 	task3ID := sc3["task_id"].(string)
 	if sc3["status"] != "queued" {
@@ -663,7 +683,7 @@ func TestPhotoCraftSinglePodRetouchTemplateDigestAndLoopbackInspect(t *testing.T
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"ins-1","result":{"structuredContent":{"project_id":"prj-1","source_revision_id":"rev-1","layers":[{"name":"Background"},{"name":"SkinLowFreqEven"}]},"isError":false}}`))
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"ins-1","result":{"structuredContent":{"project_id":"prj-1","source_revision_id":"rev-1","source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001","layers":[{"name":"Background"},{"name":"SkinLowFreqEven"}]},"isError":false}}`))
 	}))
 	defer loopbackEngine.Close()
 	if !strings.HasPrefix(loopbackEngine.URL, "http://127.0.0.1:") {
@@ -674,7 +694,7 @@ func TestPhotoCraftSinglePodRetouchTemplateDigestAndLoopbackInspect(t *testing.T
 	srv.UpstreamMCPURL = loopbackEngine.URL + "/mcp"
 	srv.UpstreamMCPToken = "loop-tok"
 
-	inspectBody := `{"jsonrpc":"2.0","id":"ins-1","method":"tools/call","params":{"name":"photocraft.document.inspect","arguments":{"project_id":"prj-1","source_revision_id":"rev-1"}}}`
+	inspectBody := `{"jsonrpc":"2.0","id":"ins-1","method":"tools/call","params":{"name":"photocraft.document.inspect","arguments":{"project_id":"prj-1","source_revision_id":"rev-1","source_artifact_id":"vfa1_00000000-0000-7000-8000-000000000001"}}}`
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(inspectBody))
 	req.Header.Set("X-User-Id", "u1")
 	req.Header.Set("X-Organization-Id", "org-1")
@@ -682,5 +702,20 @@ func TestPhotoCraftSinglePodRetouchTemplateDigestAndLoopbackInspect(t *testing.T
 	srv.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "SkinLowFreqEven") {
 		t.Fatalf("loopback document.inspect failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestProjectTaskReceiptFiltersHistoricalMedia(t *testing.T) {
+	const id = "vfa1_00000000-0000-7000-8000-000000000002"
+	rec := TaskRecord{InputPreviewURL: "legacy", Params: map[string]any{"source_artifact_id": "legacy"}, Result: map[string]any{
+		"output_preview_url": "legacy", "artifacts": map[string]any{
+			"png": map[string]any{"artifact_id": id, "filename": "legacy", "content_ref": "legacy", "bytes": 23},
+			"psd": map[string]any{"artifact_id": "legacy"}},
+		"provenance": map[string]any{"source_file_id": "legacy"}}}
+	original := rec
+	projectTaskReceipt(&rec)
+	raw, _ := json.Marshal(rec)
+	if strings.Contains(string(raw), "legacy") || !strings.Contains(string(raw), id) || !strings.Contains(string(raw), `"bytes":23`) || original.Result["output_preview_url"] != "legacy" {
+		t.Fatal(string(raw))
 	}
 }
