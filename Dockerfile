@@ -15,11 +15,8 @@ RUN set -eux; \
     mkdir -p /opt/photocraft; \
     tar -xzf /tmp/photocraft.tar.gz -C /opt/photocraft; \
     rm -f /tmp/photocraft.tar.gz; \
-    find /opt/photocraft -maxdepth 4 -ls; \
-    cli_bin="$(find /opt/photocraft -type f -name 'photocraft-cli' | head -n 1)"; \
-    if [ -z "$cli_bin" ]; then cli_bin="$(find /opt/photocraft -type f -name 'photocraft' | head -n 1)"; fi; \
-    test -n "$cli_bin"; \
-    chmod 755 "$cli_bin"; \
+    cli_bin="/opt/photocraft/photocraft-${PHOTOCRAFT_VERSION}-linux-x86_64/bin/photocraft-cli"; \
+    test -f "$cli_bin"; test -x "$cli_bin"; \
     ln -sf "$cli_bin" /usr/local/bin/photocraft-cli; \
     /usr/local/bin/photocraft-cli --version
 
