@@ -66,17 +66,17 @@ class EditRecovery(unittest.TestCase):
                     return httpx.Response(403)
                 return httpx.Response(200, json=dict(project_id=self.project, revision_id=self.revision,
                     can_write=True, manifest=dict(files=[dict(content_ref=self.source)])))
-            self.assertEqual(req.url.path, "/mcp")
+            self.assertEqual(req.url.path, "/v2/artifacts/media/budget")
             self.assertEqual(req.headers["X-Project-Id"], self.project)
-            self.assertEqual(body["params"], dict(name="artifact.budget", arguments=dict(
+            self.assertEqual(body, dict(
                 tool="artifact.read", arguments=dict(mode="metadata", content_ref=self.source,
-                    access=dict(project_id=self.project, project_revision_id=self.revision)))))
+                    access=dict(project_id=self.project, project_revision_id=self.revision))))
             basis = dict(size_bytes=3, operation="read", mode="metadata", count=1)
             quote = dict(tool="artifact.read", status="free", items=[], reason=None, points=None, basis=basis)
-            result = dict(isError=False, structuredContent=quote)
-            reply = dict(jsonrpc="2.0", id=body["id"], result=result)
-            mutate(reply, result, basis)
-            return httpx.Response(200, json=reply)
+            quote["estimated_at"] = "2026-12-26T00:00:00Z"
+            headers = {"X-Request-Id": req.headers["X-Request-Id"]}
+            status = mutate(headers, quote, basis)
+            return httpx.Response(status or 200, json=quote, headers=headers)
 
         self.handle = handle
         client.authorize_quote(self.identity, self.project, self.revision)
@@ -84,18 +84,18 @@ class EditRecovery(unittest.TestCase):
         mutate = lambda *args: None
         self.assertEqual(client.source_metadata(self.identity, ref, write=True), {"size": 3})
         for mutate, code in [
-            (lambda e, r, b: e.update(id=uid()), "INVALID_RECEIPT"),
+            (lambda e, r, b: e.clear(), "INVALID_RECEIPT"),
             (lambda e, r, b: b.update(size_bytes=True), "INVALID_RECEIPT"),
             (lambda e, r, b: b.update(mode="download"), "INVALID_RECEIPT"),
-            (lambda e, r, b: r.pop("isError"), "INVALID_RECEIPT"),
-            (lambda e, r, b: r.update(isError=True, structuredContent=dict(code="PERMISSION_DENIED")), "PERMISSION_DENIED"),
-            (lambda e, r, b: r.update(isError=True, structuredContent=dict(code="NOT_FOUND")), "ASSET_NOT_FOUND"),
+            (lambda e, r, b: r.update(estimated_at=None), "INVALID_RECEIPT"),
+            (lambda e, r, b: 403, "PERMISSION_DENIED"),
+            (lambda e, r, b: 404, "ASSET_NOT_FOUND"),
         ]:
             calls.clear()
             with self.assertRaises(PhotoCraftError) as exc:
                 client.source_metadata(self.identity, ref, write=True)
             self.assertEqual(exc.exception.code, code)
-            self.assertEqual(calls, ["/internal/v1/project/budget_source", "/mcp"])
+            self.assertEqual(calls, ["/internal/v1/project/budget_source", "/v2/artifacts/media/budget"])
         self.denied = True
         calls.clear()
         with self.assertRaises(PhotoCraftError):

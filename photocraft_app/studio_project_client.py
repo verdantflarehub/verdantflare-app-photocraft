@@ -84,6 +84,8 @@ class StudioProjectClient:
             raise PhotoCraftError("TRANSFER_INTERRUPTED", "Upstream response unavailable", 503) from exc
         if response.status_code in (401, 403):
             raise PhotoCraftError("PERMISSION_DENIED", "Access denied", 403)
+        if project_id is not None and response.is_success and response.headers.get("X-Request-Id") != headers["X-Request-Id"]:
+            raise PhotoCraftError("INVALID_RECEIPT", "Mismatched Artifact request", 502)
         return response
 
     @staticmethod
@@ -165,32 +167,20 @@ class StudioProjectClient:
         with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
             content = self._quote_source(client, identity, ref.project_id, ref.source_revision_id,
                                          write, ref.source_artifact_id)
-            rid = _uuid7_str()
             lookup = {"mode": "metadata", "content_ref": content,
                       "access": {"project_id": ref.project_id, "project_revision_id": ref.source_revision_id}}
-            body = {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
-                    "params": {"name": "artifact.budget", "arguments": {
-                        "tool": "artifact.read", "arguments": lookup}}}
-            reply = self._json(self._send(client, identity, "POST", "/mcp", body=body,
-                                          project_id=ref.project_id))
-            return self._quote_size(reply, rid)
+            body = {"tool": "artifact.read", "arguments": lookup}
+            response = self._send(client, identity, "POST", "/v2/artifacts/media/budget", body=body,
+                                  project_id=ref.project_id)
+            if response.status_code == 404:
+                raise PhotoCraftError("ASSET_NOT_FOUND", "Unknown source", 404)
+            return self._quote_size(self._json(response))
 
     @staticmethod
-    def _quote_size(reply, rid):
+    def _quote_size(quote):
         invalid = PhotoCraftError("INVALID_RECEIPT", "Invalid Artifact quote", 502)
-        result = reply.get("result")
-        if (reply.get("jsonrpc") != "2.0" or reply.get("id") != rid or "error" in reply
-                or not isinstance(result, dict) or not isinstance(result.get("structuredContent"), dict)):
-            raise invalid
-        quote = result["structuredContent"]
-        if result.get("isError") is True:
-            if quote.get("code") == "PERMISSION_DENIED":
-                raise PhotoCraftError("PERMISSION_DENIED", "Access denied", 403)
-            if quote.get("code") == "NOT_FOUND":
-                raise PhotoCraftError("ASSET_NOT_FOUND", "Unknown source", 404)
-            raise invalid
         basis = quote.get("basis")
-        if (result.get("isError") is not False or quote.get("tool") != "artifact.read"
+        if (len(quote) != 7 or not quote.get("estimated_at") or quote.get("tool") != "artifact.read"
                 or quote.get("status") != "free" or quote.get("items") != []
                 or quote.get("points", False) is not None or quote.get("reason", False) is not None
                 or not isinstance(basis, dict) or basis.get("operation") != "read"
