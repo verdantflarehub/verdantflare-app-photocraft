@@ -189,7 +189,7 @@ func mergeProps(extra map[string]any) map[string]any {
 func PhotoCraftSpec() OperatorSpec {
 	spec := OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.1.20",
+		AppVersion:  "0.2.6",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -332,7 +332,7 @@ func (s *Server) EffectiveAppVersion() string {
 	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
 		return v
 	}
-	return "0.1.20"
+	return "0.2.6"
 }
 
 func (s *Server) InitStoreFromEnv(ctx context.Context) error {
