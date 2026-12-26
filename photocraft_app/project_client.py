@@ -41,6 +41,7 @@ class CommittedRevision:
 
 class ProjectStorageClient(Protocol):
     def authorize(self, identity, project, revision, write=False): ...
+    def authorize_quote(self, identity, project, revision): ...
     def source_metadata(self, identity, ref, *, write) -> dict: ...
     def pull_source(self, identity: IdentityContext, ref: SourceRef, dest_path: Path) -> PulledArtifact: ...
 
@@ -81,6 +82,9 @@ class LocalMockProjectClient:
         perm = self.acl.get((identity.organization_id, identity.user_id, project))
         if not perm or not perm.get("read") or write and not perm.get("write"):
             raise PhotoCraftError("PERMISSION_DENIED", "Project access denied", 403)
+
+    def authorize_quote(self, identity, project, revision):
+        self.authorize(identity, project, revision)
 
     def source_metadata(self, identity, ref, *, write):
         ref.validate()

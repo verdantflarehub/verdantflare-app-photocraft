@@ -54,8 +54,31 @@ func TestBudgetNeverRunsQueue(t *testing.T) {
 	invoke(budgetTool, "user", map[string]any{"tool": budgetTool, "arguments": map[string]any{}}, 404, "tool_not_found")
 	args := map[string]any{"project_id": "p", "source_revision_id": "rev", "source_artifact_id": "vfa1_00000000-0000-7000-8000-000000000001"}
 	env := map[string]any{"tool": "photocraft.color_grade", "arguments": args}
+	fixed := args["source_artifact_id"]
+	args["source_artifact_id"] = "vfa1_bad"
+	invoke(budgetTool, "user", env, 400, "arguments.source_artifact_id")
+	args["source_artifact_id"] = fixed
+	checks := 0
+	project := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checks++
+		var a map[string]any
+		if r.URL.Path != "/internal/v1/project/budget_source" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&a) != nil || a["artifact_id"] != args["source_artifact_id"] || a["revision_id"] != "rev" || a["require_write"] != true || r.Header.Get("X-User-Id") != "user" {
+			t.Error("unexpected project lookup")
+		}
+		if checks == 3 {
+			w.WriteHeader(403)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"project_id": "p", "revision_id": "rev", "can_write": true, "manifest": map[string]any{"files": []any{map[string]any{"content_ref": map[string]string{"store_id": "s", "artifact_id": "a", "version_id": strings.TrimPrefix(asString(args["source_artifact_id"]), "vfa1_")}}}}})
+	}))
+	defer project.Close()
+	s.ProjectACL = &AppProjectACLClient{BaseURL: project.URL}
 	invoke(budgetTool, "user", env, 200, "output_count")
 	invoke(budgetTool, "user", env, 502, "INVALID_QUOTE")
+	invoke(budgetTool, "user", env, 403, "PERMISSION_DENIED")
+	if checks != 3 {
+		t.Fatal("unexpected source requests", checks)
+	}
 	args["budget_limit"] = nil
 	invoke(budgetTool, "user", env, 400, "unsupported_parameter")
 	invoke("photocraft.color_grade", "user", args, 400, "unsupported_parameter")

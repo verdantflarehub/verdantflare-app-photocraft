@@ -57,7 +57,7 @@ def estimate(service, identity, envelope, embedded):
     basis = {"count": 1, "operation": tool.removeprefix("photocraft."), "output_count": 0}
     if tool == "photocraft.operation.get":
         rec = service.store.get_for_identity(identity, args["operation_id"].strip())
-        service.project_client.authorize(identity, rec.project_id, rec.provenance.get("source_revision_id"))
+        service.project_client.authorize_quote(identity, rec.project_id, rec.provenance.get("source_revision_id"))
     else:
         ref = service._parse_source_ref(args)
         meta = service.project_client.source_metadata(identity, ref, write=editing)

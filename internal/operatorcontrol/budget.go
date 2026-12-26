@@ -98,7 +98,7 @@ func (s *Server) handleBudget(w http.ResponseWriter, r *http.Request, id any, en
 		}
 		if found && rec.UserID == user {
 			if s.ProjectACL != nil {
-				if _, _, err := s.verifyAdmission(r.Context(), user, org, rec.ProjectID, asString(rec.Params["source_revision_id"]), "", asString(rec.Params["source_artifact_id"]), true); err != nil {
+				if err := s.ProjectACL.VerifyBudgetSource(r.Context(), user, org, rec.ProjectID, asString(rec.Params["source_revision_id"]), asString(rec.Params["source_artifact_id"]), false); err != nil {
 					writeMCPToolError(w, 403, id, "PERMISSION_DENIED", "Project access denied")
 					return
 				}
@@ -114,11 +114,17 @@ func (s *Server) handleBudget(w http.ResponseWriter, r *http.Request, id any, en
 	} else {
 		for _, key := range []string{"source_artifact_id", "patch_artifact_id", "mask_artifact_id"} {
 			if v, present := a[key]; present {
-				_, _, err := s.verifyAdmission(r.Context(), user, org, asString(a["project_id"]), asString(a["source_revision_id"]), "", asString(v), true)
-				if err != nil {
-					status, code := ErrorCodeOf(err)
-					writeMCPToolError(w, status, id, code, "Source unavailable")
+				if !fixedMediaID.MatchString(asString(v)) {
+					invalid("arguments." + key)
 					return
+				}
+				if s.ProjectACL != nil {
+					err := s.ProjectACL.VerifyBudgetSource(r.Context(), user, org, asString(a["project_id"]), asString(a["source_revision_id"]), asString(v), name != "photocraft.document.inspect")
+					if err != nil {
+						status, code := ErrorCodeOf(err)
+						writeMCPToolError(w, status, id, code, "Source unavailable")
+						return
+					}
 				}
 			}
 		}
