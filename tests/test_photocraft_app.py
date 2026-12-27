@@ -137,6 +137,7 @@ class PhotoCraftAppTests(unittest.TestCase):
                 ("image.edit", {}, "tool_not_found"),
                 (grade, {}, "invalid_argument"),
                 (grade, args | {"points": None}, "unsupported_parameter"),
+                (grade, args | {"approval_id": None}, "unsupported_parameter"),
                 (grade, args | {"crop_box": [1, 1, 1, 1]}, "invalid_argument"),
                 (grade, args | {"source_revision_id": "unrelated"}, "ASSET_NOT_FOUND"),
                 ("photocraft.composite_patch", args | {"roi_box": [0, 0, 1, 1],
@@ -147,10 +148,11 @@ class PhotoCraftAppTests(unittest.TestCase):
         with self.assertRaises(PhotoCraftError) as caught:
             quote(grade, args, IdentityContext("user-ro", "org-a"))
         self.assertEqual(caught.exception.http_status, 403)
-        with self.assertRaises(PhotoCraftError) as caught:
-            svc.call_tool(identity, grade, args | {"budget_limit": None})
-        self.assertEqual(caught.exception.code, "unsupported_parameter")
-        self.assertEqual(caught.exception.details["field"], "budget_limit")
+        for field in ("budget_limit", "approval_id"):
+            with self.assertRaises(PhotoCraftError) as caught:
+                svc.call_tool(identity, grade, args | {field: None})
+            self.assertEqual(caught.exception.code, "unsupported_parameter")
+            self.assertEqual(caught.exception.details["field"], field)
 
     def test_01_tools_list_and_command_batch_hidden(self) -> None:
         r = self._rpc("tools/list")

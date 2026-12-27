@@ -20,7 +20,7 @@ func budgetSpec(targets []ToolSpec) ToolSpec {
 }
 
 func removedBudgetField[T any](args map[string]T) string {
-	for _, key := range []string{"budget_limit", "budget_per_call", "total_budget", "budget_unit", "price_ceiling", "budget", "points", "platform_points", "quote_id", "approved", "approval", "budget_approved"} {
+	for _, key := range []string{"budget_limit", "budget_per_call", "total_budget", "budget_unit", "price_ceiling", "budget", "points", "platform_points", "quote_id", "approved", "approval", "approval_id", "budget_approved"} {
 		if _, ok := args[key]; ok {
 			return key
 		}
