@@ -189,7 +189,7 @@ func mergeProps(extra map[string]any) map[string]any {
 func PhotoCraftSpec() OperatorSpec {
 	spec := OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.2.8",
+		AppVersion:  "0.2.9",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -332,7 +332,7 @@ func (s *Server) EffectiveAppVersion() string {
 	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
 		return v
 	}
-	return "0.2.8"
+	return "0.2.9"
 }
 
 func (s *Server) InitStoreFromEnv(ctx context.Context) error {
@@ -1214,17 +1214,11 @@ func (s *Server) StepQueue(ctx context.Context) {
 		upOpID := asString(rec.Result["upstream_operation_id"])
 		upDone := upstream == ""
 		if upstream != "" && upOpID != "" {
-			upPayload, isErr, _, uErr := s.callUpstreamTool(ctx, upstream, rec.UserID, rec.OrganizationID, "", "photocraft.operation.get", map[string]any{"operation_id": upOpID})
-			if uErr == nil {
-				if isErr {
-					errCode, errMsg := extractUpstreamErr(upPayload)
-					rec.Status = "failed"
-					rec.Result["error_code"] = errCode
-					rec.Result["message"] = errMsg
-					rec.Result["error"] = map[string]any{"code": errCode, "message": errMsg}
-					_ = s.updateTask(ctx, rec)
-					continue
-				}
+			upPayload, isErr, status, uErr := s.callUpstreamTool(ctx, upstream, rec.UserID, rec.OrganizationID, "", "photocraft.operation.get", map[string]any{"operation_id": upOpID})
+			// A failed lookup is not a terminal edit receipt. Keep the original
+			// operation pending until the engine confirms its own state.
+			op, _ := upPayload["operation_id"].(string)
+			if uErr == nil && status >= 200 && status < 300 && !isErr && op == upOpID {
 				switch strings.ToLower(asString(upPayload["state"])) {
 				case "retryable":
 					// Re-enter the staged edit using its original idempotency key.

@@ -142,3 +142,45 @@ func TestFrozenBudgetCannotDispatchOrRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestPollRequiresMatchingOperationReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body, want string
+	}{
+		{"rpc", 200, `{"error":{"code":-32603}}`, "running"},
+		{"permission", 200, `{"result":{"isError":true,"structuredContent":{"operation_id":"op_keep","state":"failed"}}}`, "running"},
+		{"unavailable", 503, `{"result":{"operation_id":"op_keep","state":"completed"}}`, "running"},
+		{"missing", 200, `{"result":{"state":"completed"}}`, "running"},
+		{"unrelated", 200, `{"result":{"operation_id":"op_other","state":"retryable"}}`, "running"},
+		{"confirmed", 200, `{"result":{"operation_id":"op_keep","state":"failed"}}`, "failed"},
+		{"completed", 200, `{"result":{"operation_id":"op_keep","state":"completed"}}`, "succeeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var rpc struct {
+					Params struct {
+						Name      string
+						Arguments map[string]any
+					}
+				}
+				if json.NewDecoder(r.Body).Decode(&rpc) != nil || rpc.Params.Name != "photocraft.operation.get" || rpc.Params.Arguments["operation_id"] != "op_keep" {
+					t.Error("expected lookup of original operation only")
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer engine.Close()
+			s := NewServer(PhotoCraftSpec())
+			s.UpstreamMCPURL = engine.URL
+			s.tasks = []TaskRecord{{TaskID: "original", Status: "running", Result: map[string]any{"upstream_operation_id": "op_keep"}}}
+			before, _ := json.Marshal(s.tasks)
+			s.StepQueue(context.Background())
+			after, _ := json.Marshal(s.tasks)
+			if s.tasks[0].Status != tc.want || (tc.want == "running" && !bytes.Equal(before, after)) {
+				t.Fatal(string(after))
+			}
+		})
+	}
+}
