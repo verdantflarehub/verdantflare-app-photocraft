@@ -45,63 +45,6 @@ class EditRecovery(unittest.TestCase):
         return self.client().commit_outputs(self.identity, self.project, self.revision, "edit",
                                             self.outputs, self.provenance)
 
-    def test_quote_source_never_opens_or_downloads(self):
-        ref = SourceRef(self.project, self.revision, self.provenance["source_artifact_id"])
-        client = StudioProjectClient("https://project", "https://station", "test")
-        calls = []
-
-        def handle(req):
-            calls.append(req.url.path)
-            self.assertEqual(req.method, "POST")
-            self.assertEqual(req.headers["X-User-Id"], self.identity.user_id)
-            self.assertEqual(req.headers["X-Organization-Id"], self.identity.organization_id)
-            self.assertEqual(req.headers["Authorization"], "Bearer test")
-            body = json.loads(req.content)
-            if req.url.host == "project":
-                self.assertEqual(req.url.path, "/internal/v1/project/budget_source")
-                self.assertEqual(body["project_id"], self.project)
-                self.assertEqual(body["revision_id"], self.revision)
-                self.assertEqual(body["require_write"], "artifact_id" in body)
-                if self.denied:
-                    return httpx.Response(403)
-                return httpx.Response(200, json=dict(project_id=self.project, revision_id=self.revision,
-                    can_write=True, manifest=dict(files=[dict(content_ref=self.source)])))
-            self.assertEqual(req.url.path, "/v2/artifacts/media/budget")
-            self.assertEqual(req.headers["X-Project-Id"], self.project)
-            self.assertEqual(body, dict(
-                tool="artifact.read", arguments=dict(mode="metadata", content_ref=self.source,
-                    access=dict(project_id=self.project, project_revision_id=self.revision))))
-            basis = dict(size_bytes=3, operation="read", mode="metadata", count=1)
-            quote = dict(tool="artifact.read", status="free", items=[], reason=None, points=None, basis=basis)
-            quote["estimated_at"] = "2026-12-26T00:00:00Z"
-            headers = {"X-Request-Id": req.headers["X-Request-Id"]}
-            status = mutate(headers, quote, basis)
-            return httpx.Response(status or 200, json=quote, headers=headers)
-
-        self.handle = handle
-        client.authorize_quote(self.identity, self.project, self.revision)
-        self.assertEqual(len(calls), 1)
-        mutate = lambda *args: None
-        self.assertEqual(client.source_metadata(self.identity, ref, write=True), {"size": 3})
-        for mutate, code in [
-            (lambda e, r, b: e.clear(), "INVALID_RECEIPT"),
-            (lambda e, r, b: b.update(size_bytes=True), "INVALID_RECEIPT"),
-            (lambda e, r, b: b.update(mode="download"), "INVALID_RECEIPT"),
-            (lambda e, r, b: r.update(estimated_at=None), "INVALID_RECEIPT"),
-            (lambda e, r, b: 403, "PERMISSION_DENIED"),
-            (lambda e, r, b: 404, "ASSET_NOT_FOUND"),
-        ]:
-            calls.clear()
-            with self.assertRaises(PhotoCraftError) as exc:
-                client.source_metadata(self.identity, ref, write=True)
-            self.assertEqual(exc.exception.code, code)
-            self.assertEqual(calls, ["/internal/v1/project/budget_source", "/v2/artifacts/media/budget"])
-        self.denied = True
-        calls.clear()
-        with self.assertRaises(PhotoCraftError):
-            client.source_metadata(self.identity, ref, write=True)
-        self.assertEqual(calls, ["/internal/v1/project/budget_source"])
-
     def interrupt(self, phase):
         if phase == self.fail:
             self.fail = None

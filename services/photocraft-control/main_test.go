@@ -51,7 +51,6 @@ func TestPhotoCraftControlToolsDashboardAndOnDemandJobMonitor(t *testing.T) {
 		"photocraft.add_atmosphere",
 		"photocraft.composite_patch",
 		"photocraft.export_review",
-		"photocraft.budget",
 	} {
 		if !strings.Contains(wList.Body.String(), `"`+tool+`"`) {
 			t.Fatalf("tools/list missing %s: %s", tool, wList.Body.String())

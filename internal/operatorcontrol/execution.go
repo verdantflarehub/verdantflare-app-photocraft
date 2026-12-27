@@ -110,7 +110,7 @@ func ComputeJobTemplateDigest(raw []byte) (string, error) {
 // DefaultRetouchTemplateDigest computes the canonical digest for charts/photocraft/operator/job-templates/retouch.json.
 func DefaultRetouchTemplateDigest(image string) string {
 	if strings.TrimSpace(image) == "" {
-		image = "registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:photocraft-v0.2.10"
+		image = "registry.cn-qingdao.aliyuncs.com/wod/verdantflare-app:photocraft-v0.2.11"
 	}
 	m := JobTemplateManifest{
 		Name:                    "retouch",
@@ -211,7 +211,6 @@ func parseRuntimeErrorCode(raw []byte) string {
 
 // ProjectVerifier validates caller read/write access against app-project before task admission.
 type ProjectVerifier interface {
-	VerifyBudgetSource(ctx context.Context, userID, orgID, projectID, revisionID, artifactID string, write bool) error
 	VerifyProjectAccess(ctx context.Context, userID, orgID, projectID, revisionID, sourceFileID, sourceArtifactID string) (resolvedRevID string, resolvedArtID string, err error)
 }
 
@@ -265,18 +264,7 @@ func validateSourceReferenceToken(ref string) error {
 }
 
 func (c *AppProjectACLClient) VerifyProjectAccess(ctx context.Context, userID, orgID, projectID, revisionID, sourceFileID, sourceArtifactID string) (string, string, error) {
-	return c.verifySource(ctx, userID, orgID, projectID, revisionID, sourceFileID, sourceArtifactID, false, false)
-}
 
-func (c *AppProjectACLClient) VerifyBudgetSource(ctx context.Context, userID, orgID, projectID, revisionID, artifactID string, write bool) error {
-	if c == nil || c.BaseURL == "" || revisionID == "" || !fixedMediaID.MatchString(artifactID) {
-		return ErrAssetNotFound
-	}
-	_, _, err := c.verifySource(ctx, userID, orgID, projectID, revisionID, "", artifactID, true, write)
-	return err
-}
-
-func (c *AppProjectACLClient) verifySource(ctx context.Context, userID, orgID, projectID, revisionID, sourceFileID, sourceArtifactID string, quote, write bool) (string, string, error) {
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return "", "", &ControlError{Status: http.StatusBadRequest, Code: "INVALID_ARGUMENT", Message: "project_id is required"}
@@ -295,11 +283,6 @@ func (c *AppProjectACLClient) verifySource(ctx context.Context, userID, orgID, p
 		payload["revision_id"] = strings.TrimSpace(revisionID)
 	}
 	path := "/internal/v1/project/open"
-	if quote {
-		path = "/internal/v1/project/budget_source"
-		payload["artifact_id"] = sourceArtifactID
-		payload["require_write"] = write
-	}
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(body))
 	if err != nil {
@@ -332,7 +315,6 @@ func (c *AppProjectACLClient) verifySource(ctx context.Context, userID, orgID, p
 		return "", "", &ControlError{Status: http.StatusBadGateway, Code: "PROJECT_OPEN_FAILED", Message: fmt.Sprintf("project open returned %d", resp.StatusCode)}
 	}
 	var snap struct {
-		CanWrite   bool   `json:"can_write"`
 		ProjectID  string `json:"project_id"`
 		RevisionID string `json:"revision_id"`
 		Manifest   struct {
@@ -349,9 +331,6 @@ func (c *AppProjectACLClient) verifySource(ctx context.Context, userID, orgID, p
 	if err != nil || json.Unmarshal(raw, &snap) != nil || snap.ProjectID != projectID ||
 		snap.RevisionID == "" || revisionID != "" && snap.RevisionID != revisionID {
 		return "", "", ErrAssetNotFound
-	}
-	if write && !snap.CanWrite {
-		return "", "", ErrPermissionDenied
 	}
 	var store, artifact string
 	for _, file := range snap.Manifest.Files {

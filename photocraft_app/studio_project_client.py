@@ -138,57 +138,6 @@ class StudioProjectClient:
         with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
             self._open(client, identity, project, revision, write)
 
-    def _quote_source(self, client, identity, project, revision, write, fixed=None):
-        args = {"project_id": _id(project), "revision_id": _id(revision), "require_write": write}
-        if fixed:
-            args["artifact_id"] = fixed
-        opened = self._json(self._project(client, identity, "budget_source", args))
-        if opened.get("project_id") != project or opened.get("revision_id") != revision:
-            raise PhotoCraftError("REVISION_MISMATCH", "Project revision mismatch", 409)
-        if write and opened.get("can_write") is not True:
-            raise PhotoCraftError("PERMISSION_DENIED", "Project is read-only", 403)
-        if fixed:
-            manifest = opened.get("manifest")
-            files = manifest.get("files") if isinstance(manifest, dict) else None
-            if (not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict)
-                    or not isinstance(files[0].get("content_ref"), dict)):
-                raise PhotoCraftError("INVALID_RECEIPT", "Invalid source response", 502)
-            content = _content_ref(files[0]["content_ref"])
-            if "vfa1_" + content["version_id"] != fixed:
-                raise PhotoCraftError("ASSET_NOT_FOUND", "Fixed version mismatch", 404)
-            return content
-
-    def authorize_quote(self, identity, project, revision):
-        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
-            self._quote_source(client, identity, project, revision, False)
-
-    def source_metadata(self, identity, ref, *, write):
-        ref.validate()
-        with httpx.Client(verify=self.verify_tls, timeout=self.timeout_seconds, trust_env=False) as client:
-            content = self._quote_source(client, identity, ref.project_id, ref.source_revision_id,
-                                         write, ref.source_artifact_id)
-            lookup = {"mode": "metadata", "content_ref": content,
-                      "access": {"project_id": ref.project_id, "project_revision_id": ref.source_revision_id}}
-            body = {"tool": "artifact.read", "arguments": lookup}
-            response = self._send(client, identity, "POST", "/v2/artifacts/media/budget", body=body,
-                                  project_id=ref.project_id)
-            if response.status_code == 404:
-                raise PhotoCraftError("ASSET_NOT_FOUND", "Unknown source", 404)
-            return self._quote_size(self._json(response))
-
-    @staticmethod
-    def _quote_size(quote):
-        invalid = PhotoCraftError("INVALID_RECEIPT", "Invalid Artifact quote", 502)
-        basis = quote.get("basis")
-        if (len(quote) != 7 or not quote.get("estimated_at") or quote.get("tool") != "artifact.read"
-                or quote.get("status") != "free" or quote.get("items") != []
-                or quote.get("points", False) is not None or quote.get("reason", False) is not None
-                or not isinstance(basis, dict) or basis.get("operation") != "read"
-                or basis.get("mode") != "metadata" or type(basis.get("count")) is not int
-                or basis["count"] != 1 or type(basis.get("size_bytes")) is not int or basis["size_bytes"] < 0):
-            raise invalid
-        return {"size": basis["size_bytes"]}
-
     def staged(self, identity, project, operation):
         return self.journal and self.journal.batch(self.journal.key(identity, project, operation)) is not None
 
