@@ -189,7 +189,7 @@ func mergeProps(extra map[string]any) map[string]any {
 func PhotoCraftSpec() OperatorSpec {
 	spec := OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.2.6",
+		AppVersion:  "0.2.7",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -332,7 +332,7 @@ func (s *Server) EffectiveAppVersion() string {
 	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
 		return v
 	}
-	return "0.2.6"
+	return "0.2.7"
 }
 
 func (s *Server) InitStoreFromEnv(ctx context.Context) error {
@@ -508,19 +508,30 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
-		if s.isStoppedNow(r.Context()) {
-			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
-			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
-			return
-		}
 		var req struct {
 			ProjectID        string         `json:"projectId"`
 			IdempotencyKey   string         `json:"idempotencyKey"`
 			SourceArtifactID string         `json:"sourceArtifactId"`
 			Params           map[string]any `json:"params"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
+		var fields map[string]json.RawMessage
+		if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &fields) != nil || fields == nil || json.Unmarshal(raw, &req) != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid task payload")
+			return
+		}
+		field := removedBudgetField(fields)
+		if key := removedBudgetField(req.Params); field == "" && key != "" {
+			field = "params." + key
+		}
+		if field != "" {
+			const code = "unsupported_parameter"
+			writeJSON(w, 400, map[string]any{"code": code, "errorCode": code, "error_code": code, "details": map[string]any{"field": field}, "message": "Query photocraft.budget separately."})
+			return
+		}
+		if s.isStoppedNow(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
+			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
 		if req.Params == nil {
@@ -1218,7 +1229,7 @@ func (s *Server) StepQueue(ctx context.Context) {
 				case "retryable":
 					// Re-enter the staged edit using its original idempotency key.
 					// Never launch another runtime job for an upload interruption.
-					if !stopped {
+					if !stopped && removedBudgetField(rec.Params) == "" {
 						tool, args := buildUpstreamToolCall(rec)
 						retry, failed, _, err := s.callUpstreamTool(ctx, upstream, rec.UserID, rec.OrganizationID, "", tool, args)
 						if err == nil && (failed || asString(retry["operation_id"]) != upOpID) {
@@ -1269,7 +1280,8 @@ func (s *Server) StepQueue(ctx context.Context) {
 	}
 
 	for _, rec := range active {
-		if rec.Status != "queued" {
+		// Keep frozen legacy requests readable. Never change the digest or dispatch a stripped request.
+		if rec.Status != "queued" || removedBudgetField(rec.Params) != "" {
 			continue
 		}
 		if s.Runtime == nil && runningCount >= 1 {

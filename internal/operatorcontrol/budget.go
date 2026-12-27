@@ -19,12 +19,19 @@ func budgetSpec(targets []ToolSpec) ToolSpec {
 			"properties": map[string]any{"tool": map[string]any{"type": "string", "enum": names}, "arguments": map[string]any{"type": "object"}}}}
 }
 
-func rejectBudgetFields(w http.ResponseWriter, id any, args map[string]any, prefix string) bool {
-	for _, key := range []string{"budget_limit", "budget_per_call", "total_budget", "budget_unit", "price_ceiling", "budget", "points", "platform_points", "quote_id"} {
+func removedBudgetField[T any](args map[string]T) string {
+	for _, key := range []string{"budget_limit", "budget_per_call", "total_budget", "budget_unit", "price_ceiling", "budget", "points", "platform_points", "quote_id", "approved", "approval", "budget_approved"} {
 		if _, ok := args[key]; ok {
-			writeMCPToolResult(w, 400, id, map[string]any{"error": map[string]any{"code": "unsupported_parameter", "details": map[string]any{"field": prefix + key}, "message": "Update the client and query photocraft.budget separately."}}, true)
-			return true
+			return key
 		}
+	}
+	return ""
+}
+
+func rejectBudgetFields(w http.ResponseWriter, id any, args map[string]any, prefix string) bool {
+	if key := removedBudgetField(args); key != "" {
+		writeMCPToolResult(w, 400, id, map[string]any{"error": map[string]any{"code": "unsupported_parameter", "details": map[string]any{"field": prefix + key}, "message": "Update the client and query photocraft.budget separately."}}, true)
+		return true
 	}
 	return false
 }
