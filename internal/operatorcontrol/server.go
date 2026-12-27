@@ -189,7 +189,7 @@ func mergeProps(extra map[string]any) map[string]any {
 func PhotoCraftSpec() OperatorSpec {
 	spec := OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.2.9",
+		AppVersion:  "0.2.10",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -332,7 +332,7 @@ func (s *Server) EffectiveAppVersion() string {
 	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
 		return v
 	}
-	return "0.2.9"
+	return "0.2.10"
 }
 
 func (s *Server) InitStoreFromEnv(ctx context.Context) error {
@@ -836,6 +836,19 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) callAndWriteUpstreamTool(w http.ResponseWriter, r *http.Request, rpcID any, upstream, toolName string, arguments map[string]any) {
 	payload, isErr, status, err := s.callUpstreamTool(r.Context(), upstream, r.Header.Get("X-User-Id"), r.Header.Get("X-Organization-Id"), r.Header.Get("X-Request-Id"), toolName, arguments)
+	if toolName == budgetTool {
+		switch {
+		case err != nil:
+			writeMCPToolError(w, 502, rpcID, "UPSTREAM_UNAVAILABLE", "PhotoCraft metadata service unavailable")
+		case isErr:
+			writeBudgetFailure(w, rpcID, status, payload, arguments)
+		case status != http.StatusOK || !validLocalQuote(payload, arguments["tool"]):
+			writeMCPToolError(w, 502, rpcID, "INVALID_QUOTE", "Invalid PhotoCraft quote")
+		default:
+			writeMCPToolResult(w, 200, rpcID, payload, false)
+		}
+		return
+	}
 	if err != nil {
 		writeMCPToolError(w, http.StatusBadGateway, rpcID, "UPSTREAM_UNAVAILABLE", err.Error())
 		return
@@ -850,10 +863,6 @@ func (s *Server) callAndWriteUpstreamTool(w http.ResponseWriter, r *http.Request
 			}
 		}
 		writeMCPToolResult(w, status, rpcID, payload, true)
-		return
-	}
-	if toolName == budgetTool && (status != http.StatusOK || !validLocalQuote(payload, arguments["tool"])) {
-		writeMCPToolError(w, http.StatusBadGateway, rpcID, "INVALID_QUOTE", "Invalid PhotoCraft quote")
 		return
 	}
 	writeMCPToolResult(w, http.StatusOK, rpcID, payload, false)
@@ -907,6 +916,12 @@ func (s *Server) callUpstreamTool(ctx context.Context, upstream, userID, orgID, 
 		return map[string]any{}, resp.StatusCode >= 400, resp.StatusCode, nil
 	}
 	isErr, _ := env.Result["isError"].(bool)
+	if toolName == budgetTool && !isErr {
+		sc, _ := env.Result["structuredContent"].(map[string]any)
+		if len(sc) == 0 || !matchingBudgetContent(env.Result, sc) {
+			return nil, false, http.StatusBadGateway, nil
+		}
+	}
 	if sc, ok := env.Result["structuredContent"].(map[string]any); ok && len(sc) > 0 {
 		return sc, isErr, resp.StatusCode, nil
 	}

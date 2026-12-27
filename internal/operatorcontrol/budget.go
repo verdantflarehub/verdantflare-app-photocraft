@@ -1,7 +1,10 @@
 package operatorcontrol
 
 import (
+	"encoding/json"
+	"math"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -144,11 +147,101 @@ func (s *Server) handleBudget(w http.ResponseWriter, r *http.Request, id any, en
 	s.callAndWriteUpstreamTool(w, r, id, upstream, budgetTool, envelope)
 }
 
+// Keep the public error category and the failing request field. Provider
+// messages and arbitrary details may contain private inputs or service URLs.
+func writeBudgetFailure(w http.ResponseWriter, id any, status int, payload, envelope map[string]any) {
+	failure, _ := payload["error"].(map[string]any)
+	code := asString(failure["code"])
+	if status < 400 && quoteInteger(failure["http_status"], 400) && failure["http_status"].(float64) < 600 {
+		status = int(failure["http_status"].(float64))
+	}
+	if status < 400 || status >= 600 {
+		status = 502
+	}
+	switch code {
+	case "invalid_argument", "INVALID_ARGUMENT", "unsupported_parameter":
+		details, _ := failure["details"].(map[string]any)
+		field := asString(details["field"])
+		args, _ := envelope["arguments"].(map[string]any)
+		key, nested := strings.CutPrefix(field, "arguments.")
+		if _, provided := args[key]; field != "tool" && field != "arguments" && (!nested || !provided) {
+			field = "arguments"
+		}
+		writeMCPToolResult(w, status, id, map[string]any{"error": map[string]any{
+			"code": code, "message": "Invalid PhotoCraft quote parameters", "http_status": status,
+			"details": map[string]any{"field": field},
+		}}, true)
+	case "tool_not_found", "OPERATION_NOT_FOUND", "PERMISSION_DENIED", "INPUT_FILE_TOO_LARGE",
+		"INPUT_DIMENSIONS_EXCEEDED", "FORBIDDEN_SOURCE_REFERENCE", "SOURCE_INTEGRITY_FAILED",
+		"REVISION_CONFLICT", "REVISION_MISMATCH", "INVALID_RECEIPT", "STORAGE_UNAVAILABLE", "UPSTREAM_ERROR":
+		writeMCPToolError(w, status, id, code, "PhotoCraft quote unavailable")
+	default:
+		writeMCPToolError(w, 502, id, "INVALID_QUOTE", "Invalid PhotoCraft quote")
+	}
+}
+
+// The engine may repeat the same receipt in text and structured content.
+// Never choose between conflicting copies of an estimate.
+func matchingBudgetContent(result, quote map[string]any) bool {
+	if content, present := result["content"]; present {
+		parts, ok := content.([]any)
+		if !ok || len(parts) != 1 {
+			return false
+		}
+		part, _ := parts[0].(map[string]any)
+		var text map[string]any
+		if part["type"] != "text" || json.Unmarshal([]byte(asString(part["text"])), &text) != nil || !reflect.DeepEqual(text, quote) {
+			return false
+		}
+	}
+	flat := cloneWithoutKeys(result, "content", "structuredContent", "isError")
+	return len(flat) == 0 || reflect.DeepEqual(flat, quote)
+}
+
+func quoteInteger(value any, min float64) bool {
+	n, ok := value.(float64)
+	return ok && n >= min && n < 1<<53 && n == math.Trunc(n)
+}
+
 func validLocalQuote(q map[string]any, target any) bool {
 	items, ok := q["items"].([]any)
 	basis, _ := q["basis"].(map[string]any)
 	_, err := time.Parse(time.RFC3339Nano, asString(q["estimated_at"]))
 	_, points := q["points"]
 	_, reason := q["reason"]
-	return ok && items != nil && len(items) == 0 && len(basis) > 0 && err == nil && q["tool"] == target && q["status"] == "free" && points && q["points"] == nil && reason && q["reason"] == nil
+	if len(q) != 7 || !ok || items == nil || len(items) != 0 || err != nil || q["tool"] != target ||
+		q["status"] != "free" || !points || q["points"] != nil || !reason || q["reason"] != nil ||
+		basis["count"] != float64(1) || basis["operation"] != strings.TrimPrefix(asString(target), "photocraft.") {
+		return false
+	}
+	if target == "photocraft.operation.get" {
+		return len(basis) == 3 && basis["output_count"] == float64(0)
+	}
+	width, w := basis["width"]
+	height, h := basis["height"]
+	if !w || !h || !quoteInteger(basis["size_bytes"], 0) ||
+		((width != nil || height != nil) && (!quoteInteger(width, 1) || !quoteInteger(height, 1))) {
+		return false
+	}
+	expected := 6
+	if target == "photocraft.document.inspect" {
+		if basis["output_count"] != float64(0) {
+			return false
+		}
+	} else {
+		if basis["output_count"] != float64(3) || !reflect.DeepEqual(basis["outputs"], []any{"png", "psd", "comparison_ab"}) {
+			return false
+		}
+		expected++
+	}
+	for _, key := range []string{"roi", "crop"} {
+		if value, present := basis[key]; present {
+			box, _ := value.(map[string]any)
+			if len(box) != 2 || !quoteInteger(box["width"], 1) || !quoteInteger(box["height"], 1) {
+				return false
+			}
+			expected++
+		}
+	}
+	return len(basis) == expected
 }

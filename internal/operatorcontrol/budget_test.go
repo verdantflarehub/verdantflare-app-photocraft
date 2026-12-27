@@ -29,7 +29,7 @@ func TestBudgetNeverRunsQueue(t *testing.T) {
 		if json.NewDecoder(r.Body).Decode(&body) != nil || body.Params.Name != budgetTool || body.Params.Arguments["tool"] != "photocraft.color_grade" || r.Header.Get("X-User-Id") != "user" || r.Header.Get("X-Organization-Id") != "org" {
 			t.Error("unexpected engine dispatch")
 		}
-		json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"structuredContent": map[string]any{"tool": "photocraft.color_grade", "status": "free", "items": []any{}, "points": nil, "basis": map[string]any{"output_count": 3}, "reason": nil, "estimated_at": "2026-12-25T12:00:00Z"}}})
+		json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"structuredContent": editQuote()}})
 	}))
 	defer engine.Close()
 	s.UpstreamMCPURL = engine.URL
@@ -87,6 +87,72 @@ func TestBudgetNeverRunsQueue(t *testing.T) {
 	invoke(budgetTool, "user", env, 409, "APP_STOPPED")
 	if calls != 2 {
 		t.Fatal("unexpected engine calls", calls)
+	}
+}
+
+func editQuote() map[string]any {
+	return map[string]any{"tool": "photocraft.color_grade", "status": "free", "items": []any{}, "points": nil,
+		"basis": map[string]any{"operation": "color_grade", "count": 1, "output_count": 3,
+			"width": nil, "height": nil, "size_bytes": 123, "outputs": []any{"png", "psd", "comparison_ab"}},
+		"reason": nil, "estimated_at": "2026-12-25T12:00:00Z"}
+}
+
+func TestBudgetFiltersEngineReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"ok", 200, "output_count"}, {"text", 502, "INVALID_QUOTE"}, {"flat", 502, "INVALID_QUOTE"},
+		{"top", 502, "INVALID_QUOTE"}, {"crop", 502, "INVALID_QUOTE"}, {"outputs", 502, "INVALID_QUOTE"},
+		{"denied", 403, "PERMISSION_DENIED"}, {"invalid", 400, "arguments.crop_box"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				q := editQuote()
+				b := q["basis"].(map[string]any)
+				crop := map[string]any{"width": 20, "height": 10}
+				b["crop"] = crop
+				switch tc.name {
+				case "denied", "invalid":
+					code := "PERMISSION_DENIED"
+					if tc.name == "invalid" {
+						code = "invalid_argument"
+					}
+					failure := map[string]any{"code": code, "http_status": tc.status, "message": "private_marker",
+						"details": map[string]any{"field": "arguments.crop_box", "token": "private_marker"}}
+					json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"isError": true, "structuredContent": map[string]any{"error": failure}}})
+					return
+				case "top":
+					q["platform_points"] = "private_marker"
+				case "crop":
+					crop["prompt"] = "private_marker"
+				case "outputs":
+					b["outputs"] = []any{"png", "psd", map[string]any{"token": "private_marker"}}
+				}
+				text, _ := json.Marshal(q)
+				if tc.name == "text" {
+					text = []byte(`{"prompt":"private_marker"}`)
+				}
+				result := cloneWithoutKeys(q)
+				result["structuredContent"] = q
+				result["content"] = []any{map[string]any{"type": "text", "text": string(text)}}
+				if tc.name == "flat" {
+					result["reason"] = "private_marker"
+				}
+				json.NewEncoder(w).Encode(map[string]any{"result": result})
+			}))
+			defer engine.Close()
+			s := NewServer(PhotoCraftSpec())
+			rec := httptest.NewRecorder()
+			s.callAndWriteUpstreamTool(rec, httptest.NewRequest("POST", "/mcp", nil), 1, engine.URL, budgetTool,
+				map[string]any{"tool": "photocraft.color_grade", "arguments": map[string]any{"crop_box": []int{0, 0, 20, 10}}})
+			if calls != 1 || rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) || strings.Contains(rec.Body.String(), "private_marker") {
+				t.Fatalf("calls=%d code=%d", calls, rec.Code)
+			}
+		})
 	}
 }
 
