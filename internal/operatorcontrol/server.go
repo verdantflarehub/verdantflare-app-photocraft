@@ -189,7 +189,7 @@ func mergeProps(extra map[string]any) map[string]any {
 func PhotoCraftSpec() OperatorSpec {
 	spec := OperatorSpec{
 		AppID:       "photocraft",
-		AppVersion:  "0.2.12",
+		AppVersion:  "0.2.13",
 		DisplayName: "PhotoCraft",
 		Subtitle:    "非破坏性电影级人像精修、精准调色、特效伤妆、深度分层烟雾与分层 .psd 工程算子应用。",
 		GPUCount:    0,
@@ -331,7 +331,7 @@ func (s *Server) EffectiveAppVersion() string {
 	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
 		return v
 	}
-	return "0.2.12"
+	return "0.2.13"
 }
 
 func (s *Server) InitStoreFromEnv(ctx context.Context) error {
@@ -369,10 +369,6 @@ func (s *Server) renderDashboardHTML() string {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == specPath {
-		s.operationSpec(w, r)
-		return
-	}
 	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Spec.AppID, "version": s.EffectiveAppVersion(), "gpuCount": 0})
 		return

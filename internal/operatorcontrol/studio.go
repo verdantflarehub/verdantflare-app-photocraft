@@ -3,6 +3,7 @@ package operatorcontrol
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -325,6 +326,27 @@ func RunMain(srv *Server) {
 	}
 	defer srv.Close()
 
+	// Only the dedicated TLS listener exposes the read-only operation route.
+	if os.Getenv("PHOTOCRAFT_SPEC_TLS") == "1" {
+		const dir = "/var/run/secrets/verdantflare/photocraft-spec/"
+		if len(os.Getenv("PHOTOCRAFT_IMAGE_SPEC_TOKEN")) < 32 {
+			log.Fatal("missing Image operation identity")
+		}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != specPath || r.URL.RawPath != "" {
+				http.NotFound(w, r)
+				return
+			}
+			srv.operationSpec(w, r)
+		})
+		specServer := &http.Server{Addr: ":8445", Handler: handler, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
+		go func() {
+			if err := specServer.ListenAndServeTLS(dir+"tls.crt", dir+"tls.key"); err != nil && err != http.ErrServerClosed {
+				log.Fatal(err)
+			}
+		}()
+		defer specServer.Close()
+	}
 	srv.StartWorker(ctx)
 
 	reg, enabled, err := NewEtcdRegistrarFromEnv(srv.Spec, srv.EffectiveAppVersion(), os.Getenv)
