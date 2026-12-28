@@ -237,7 +237,8 @@ func (s *Server) operationSpec(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		id.project = rec.ProjectID
-		body := specObject{"project_id": id.project, "require_write": false}
+		// Project uses omitempty and rejects an explicit false for read-only access.
+		body := specObject{"project_id": id.project}
 		if rev, ok := rec.Params["source_revision_id"].(string); ok && rev != "" {
 			body["revision_id"] = rev
 		}
